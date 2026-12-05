@@ -1,0 +1,72 @@
+# Status and plan
+
+## Status
+
+**Tested on a phone:**
+- startup speed, with the first live picture in about 0.4–0.7 s
+- shutter delay, with the exposure starting about 110–150 ms after the press
+- JPEG saving, with correct EXIF and orientation, upright and landscape
+- grid
+- hidden status bar
+- manual focus, peaking and loupe
+- photos carry no peaking colour
+
+**Built and installed, not yet tested on a phone:**
+- the pro controls row (ISO, shutter, WB, EV) and the app's own metering
+- the gallery: grid, viewer gestures, share, info, trash and undo
+- front camera
+- haptics
+- RAW / DNG. The DNG writer passes a unit test, and LibRaw develops a synthetic DNG it wrote
+  correctly. No DNG from a real shot has been checked yet.
+
+## Things to check while using it
+
+- **Back in the gallery.** This relies on `android:enableOnBackInvokedCallback="false"`. If a
+  newer Android ignores it, Back closes the app instead of going back to the grid or camera.
+  - The fix: register an `OnBackInvokedCallback` through JNI.
+- **Haptics.** These are called from the app's own thread. If Android refuses that, they just do
+  nothing; the log says so.
+  - The fix: post the call to the main thread.
+- **Gallery orientation.** Photos are decoded with Android's `AImageDecoder`, which should apply
+  the EXIF rotation. Check that portrait photos stand upright in the gallery.
+- **RAW.**
+  - Check that DNGs open in a raw editor with sensible colour and even corners (the lens-shading
+    gain maps).
+  - Check how much RAW slows saving and back-to-back shots.
+- **Front camera.**
+  - Exposure on a tap, mirrored preview, unmirrored photos.
+  - The orientation of photos taken in landscape.
+- **Long exposures** (shutter over 1/15 s): the live picture stays smooth, and the photo gets
+  the real exposure.
+- **Metering** with only ISO or only shutter set: it settles and doesn't hunt.
+
+## Next
+
+1. **Review fixes**, from using it for a few days.
+2. **On-device test pass** over adb for everything listed above.
+3. **Polish:**
+   - an animation when switching cameras;
+   - a shutter animation;
+   - a calmer peaking option;
+   - remembering the last camera, maybe.
+4. **Zero shutter lag**, maybe. The NDK has no reprocessing, so this would mean keeping a ring
+   of full-size frames and encoding the chosen one ourselves. A big change, only if the
+   ~110–150 ms delay matters in practice.
+5. **Release builds:** a real signing key kept outside the repo, and version numbers.
+
+## Security and privacy rules for this repo
+
+- The repo is public. Commits use the GitHub no-reply identity only.
+- Never commit any of these:
+  - photos, DNGs, screenshots or logs from a real phone;
+  - device serial numbers;
+  - local paths;
+  - keystores or any signing key. `.gitignore` covers `*.keystore` and `*.apk`.
+- The debug key's password, `android`, is Android's public default, not a secret. A release key
+  must never be committed or written into the scripts.
+- The app itself:
+  - asks for the camera permission only;
+  - has no network access;
+  - keeps no analytics;
+  - only sees and changes the photos it saved itself.
+- Scan the staged files before every push.
