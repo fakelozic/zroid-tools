@@ -1,0 +1,124 @@
+//! What's drawn over the live picture: the grid, the level, and the buttons that turn them on.
+
+const std = @import("std");
+const gpu_mod = @import("gpu.zig");
+const Gpu = gpu_mod.Gpu;
+const Rect = gpu_mod.Rect;
+const Color = gpu_mod.Color;
+
+pub const yellow: Color = .{ 1.0, 0.84, 0.04, 1 };
+
+fn faded(color: Color, alpha: f32) Color {
+    return .{ color[0], color[1], color[2], color[3] * alpha };
+}
+
+/// Lines dividing `r` in thirds each way.
+pub fn grid(g: *Gpu, r: Rect, dp: f32) void {
+    const w = @max(1, 0.75 * dp);
+    const color: Color = .{ 1, 1, 1, 0.4 };
+    for (1..3) |i| {
+        const k: f32 = @floatFromInt(i);
+        g.shape(.{ .x = r.x + r.w * k / 3 - w / 2, .y = r.y, .w = w, .h = r.h }, 0, 0, color);
+        g.shape(.{ .x = r.x, .y = r.y + r.h * k / 3 - w / 2, .w = r.w, .h = w }, 0, 0, color);
+    }
+}
+
+pub const Level = struct {
+    /// Where the horizon runs on screen (radians clockwise from across).
+    horizon: f32,
+    /// Where it runs when the phone is held exactly level the way it's held now.
+    target: f32,
+    /// Within a degree of level.
+    level: bool,
+};
+
+/// From gravity (x right, y up the screen, z out of it) and how the phone is held (`turn`
+/// degrees clockwise). Null while the phone points mostly up or down: then there's no horizon.
+pub fn levelOf(gravity: [3]f32, turn: i32) ?Level {
+    const x = gravity[0];
+    const y = gravity[1];
+    const z = gravity[2];
+    if ((x * x + y * y) * 3 < z * z) return null;
+    const horizon = std.math.atan2(x, y);
+    const target = -@as(f32, @floatFromInt(turn)) * std.math.pi / 180.0;
+    var off = @mod(horizon - target + std.math.pi, 2 * std.math.pi) - std.math.pi;
+    // A line looks the same turned half a circle.
+    if (off > std.math.pi / 2.0) off -= std.math.pi;
+    if (off < -std.math.pi / 2.0) off += std.math.pi;
+    return .{ .horizon = target + off, .target = target, .level = @abs(off) < std.math.pi / 180.0 };
+}
+
+/// A line along the horizon through the picture's middle, between two short marks that show
+/// level; all three turn yellow and line up when the phone is level.
+pub fn level(g: *Gpu, r: Rect, dp: f32, l: Level) void {
+    const cx = r.x + r.w / 2;
+    const cy = r.y + r.h / 2;
+    const color = if (l.level) yellow else Color{ 1, 1, 1, 0.9 };
+    const width = 2 * dp;
+    const half = 48 * dp;
+    g.line(cx, cy, half * 2, width, if (l.level) l.target else l.horizon, color);
+    const mark = 22 * dp;
+    const gap = 12 * dp;
+    const d = half + gap + mark / 2;
+    const ux = @cos(l.target);
+    const uy = @sin(l.target);
+    const mark_color = if (l.level) yellow else Color{ 1, 1, 1, 0.6 };
+    g.line(cx - ux * d, cy - uy * d, mark, width, l.target, mark_color);
+    g.line(cx + ux * d, cy + uy * d, mark, width, l.target, mark_color);
+}
+
+/// The grid button's picture: a rounded square split in thirds.
+pub fn gridIcon(g: *Gpu, cx: f32, cy: f32, dp: f32, on: bool) void {
+    const color = if (on) yellow else Color{ 1, 1, 1, 0.85 };
+    const size = 20 * dp;
+    const stroke = 1.6 * dp;
+    const box: Rect = .{ .x = cx - size / 2, .y = cy - size / 2, .w = size, .h = size };
+    g.shape(box, 4 * dp, stroke, color);
+    for (1..3) |i| {
+        const k: f32 = @floatFromInt(i);
+        g.shape(.{ .x = box.x + size * k / 3 - stroke / 2, .y = box.y, .w = stroke, .h = size }, 0, 0, color);
+        g.shape(.{ .x = box.x, .y = box.y + size * k / 3 - stroke / 2, .w = size, .h = stroke }, 0, 0, color);
+    }
+}
+
+/// The level button's picture: the level itself, small.
+pub fn levelIcon(g: *Gpu, cx: f32, cy: f32, dp: f32, on: bool) void {
+    const color = if (on) yellow else Color{ 1, 1, 1, 0.85 };
+    const width = 1.8 * dp;
+    g.line(cx, cy, 10 * dp, width, 0, color);
+    g.line(cx - 10 * dp, cy, 5 * dp, width, 0, faded(color, 0.75));
+    g.line(cx + 10 * dp, cy, 5 * dp, width, 0, faded(color, 0.75));
+}
+
+/// The front/back camera button's icon: two arrows chasing each other round a circle.
+pub fn switchIcon(g: *Gpu, cx: f32, cy: f32, dp: f32, color: Color) void {
+    const r = 11 * dp;
+    const w = 2 * dp;
+    for ([_]f32{ 0, std.math.pi }) |start| {
+        // An arc of about 140°, drawn as short straight pieces.
+        const a0 = start + 0.35;
+        const a1 = start + std.math.pi - 0.35;
+        const n = 10;
+        for (0..n) |i| {
+            const t0 = a0 + (a1 - a0) * @as(f32, @floatFromInt(i)) / n;
+            const t1 = a0 + (a1 - a0) * @as(f32, @floatFromInt(i + 1)) / n;
+            const x0 = cx + r * @cos(t0);
+            const y0 = cy + r * @sin(t0);
+            const x1 = cx + r * @cos(t1);
+            const y1 = cy + r * @sin(t1);
+            const len = @sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)) + w * 0.6;
+            g.line((x0 + x1) / 2, (y0 + y1) / 2, len, w, std.math.atan2(y1 - y0, x1 - x0), color);
+        }
+        // The arrowhead at the arc's end, pointing along it (clockwise).
+        const ex = cx + r * @cos(a1);
+        const ey = cy + r * @sin(a1);
+        const along = a1 + std.math.pi / 2.0;
+        for ([_]f32{ 0.6, -0.6 }) |spread| {
+            const back = along + std.math.pi + spread;
+            const len = 6 * dp;
+            const hx = ex + len / 2 * @cos(back);
+            const hy = ey + len / 2 * @sin(back);
+            g.line(hx, hy, len + w * 0.5, w, back, color);
+        }
+    }
+}

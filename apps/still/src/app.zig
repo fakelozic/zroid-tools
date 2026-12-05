@@ -1,0 +1,896 @@
+//! The app's thread: it waits on one looper for Android's events (main.zig), touches and keys,
+//! and new camera frames; draws when something changed; runs the camera while the app is in
+//! front and lets it go the moment it isn't.
+
+const std = @import("std");
+const c = @import("c");
+const main = @import("main.zig");
+const log = @import("log.zig");
+const camera_mod = @import("camera.zig");
+const Camera = camera_mod.Camera;
+const focus = @import("focus.zig");
+const controls = @import("controls.zig");
+const Control = controls.Control;
+const jni = @import("jni.zig");
+const Font = @import("text.zig").Font;
+const gpu_mod = @import("gpu.zig");
+const Gpu = gpu_mod.Gpu;
+const Rect = gpu_mod.Rect;
+const overlay = @import("overlay.zig");
+const Settings = @import("settings.zig").Settings;
+const gallery_mod = @import("gallery.zig");
+const Gallery = gallery_mod.Gallery;
+const library = @import("library.zig");
+
+const id_events = 1;
+const id_input = 2;
+const id_frames = 3;
+const id_sensor = 4;
+const id_library = 5;
+
+const white: gpu_mod.Color = .{ 1, 1, 1, 1 };
+const pressed_grey: gpu_mod.Color = .{ 0.72, 0.72, 0.72, 1 };
+
+/// How long the picture dims after a photo, so it's clear one was taken.
+const flash_ns = 140 * std.time.ns_per_ms;
+
+const Layout = struct {
+    preview: Rect,
+    shutter_x: f32,
+    shutter_y: f32,
+    shutter_r: f32,
+    /// The top bar's buttons: centres, and how near a touch must be.
+    level_x: f32,
+    grid_x: f32,
+    raw_x: f32,
+    buttons_y: f32,
+    button_r: f32,
+    /// The row of controls under the picture (just focus, for now) and the focus dial.
+    bar_y: f32,
+    dial: Rect,
+    /// The gallery button, left of the shutter: its middle and half its size.
+    thumb_x: f32,
+    thumb_r: f32,
+    /// The front/back camera button, right of the shutter.
+    switch_x: f32,
+    dp: f32,
+
+    fn of(w: f32, h: f32, dp: f32) Layout {
+        const preview_h = w * 4.0 / 3.0;
+        const top = @min(64 * dp, @max(0, h - preview_h));
+        const bottom = top + preview_h;
+        return .{
+            .preview = .{ .x = 0, .y = top, .w = w, .h = preview_h },
+            .shutter_x = w / 2,
+            .shutter_y = bottom + (h - bottom) * 0.45,
+            .shutter_r = 38 * dp,
+            // On the left: the status bar is hidden, but Android's camera-in-use dot shows
+            // top right regardless.
+            .grid_x = 36 * dp,
+            .level_x = 92 * dp,
+            .raw_x = 152 * dp,
+            .buttons_y = @max(top / 2, 24 * dp),
+            .button_r = 26 * dp,
+            .bar_y = bottom + 34 * dp,
+            .dial = .{ .x = 0, .y = bottom - 64 * dp, .w = w, .h = 64 * dp },
+            .thumb_x = w / 2 - 120 * dp,
+            .thumb_r = 26 * dp,
+            .switch_x = w / 2 + 120 * dp,
+            .dp = dp,
+        };
+    }
+
+    fn onShutter(l: Layout, x: f32, y: f32) bool {
+        return near(x, y, l.shutter_x, l.shutter_y, l.shutter_r + 16 * l.dp);
+    }
+
+    /// The row's button under (x, y), if any.
+    fn chipAt(l: Layout, x: f32, y: f32) ?Control {
+        if (@abs(y - l.bar_y) > 26 * l.dp or x < 0 or x >= l.preview.w) return null;
+        const slot: usize = @intFromFloat(x / (l.preview.w / 5));
+        return @enumFromInt(@min(slot, 4));
+    }
+
+    fn chipX(l: Layout, control: Control) f32 {
+        return l.preview.w / 5 * (@as(f32, @floatFromInt(@intFromEnum(control))) + 0.5);
+    }
+
+    /// Where (x, y) is in the picture, 0..1 across and down; null if outside it.
+    fn inPreview(l: Layout, x: f32, y: f32) ?[2]f32 {
+        if (!l.preview.contains(x, y)) return null;
+        return .{ (x - l.preview.x) / l.preview.w, (y - l.preview.y) / l.preview.h };
+    }
+
+    fn near(x: f32, y: f32, cx: f32, cy: f32, reach: f32) bool {
+        const dx = x - cx;
+        const dy = y - cy;
+        return dx * dx + dy * dy <= reach * reach;
+    }
+};
+
+const package = "io.github.fakelozic.still";
+
+/// How the phone is held, from gravity (x right, y up the screen, z out of it; m/s²): degrees
+/// clockwise from upright, to the nearest 90, keeping `was` while it's lying flat or between
+/// two (within 25° of halfway), so it doesn't flicker.
+fn turnOf(x: f32, y: f32, z: f32, was: i32) ?i32 {
+    if ((x * x + y * y) * 4 < z * z) return null;
+    // Android's OrientationEventListener: 0 upright, 90 turned clockwise, 270 counterclockwise.
+    const angle = std.math.atan2(y, -x) * 180.0 / std.math.pi;
+    const degrees = @mod(90.0 - angle, 360.0);
+    const nearest: i32 = @mod(@as(i32, @intFromFloat(@round(degrees / 90.0))) * 90, 360);
+    if (nearest == was) return null;
+    const off = @abs(@mod(degrees - @as(f32, @floatFromInt(nearest)) + 180.0, 360.0) - 180.0);
+    return if (off < 45.0 - 25.0) nearest else null;
+}
+
+/// What a finger landed on, and what it has done since.
+const Touch = struct {
+    on: enum { preview, dial, other },
+    x: f32,
+    y: f32,
+    at: u64,
+    moved: bool = false,
+    held: bool = false,
+};
+
+/// Where a tap or long press focused.
+const Ring = struct {
+    x: f32,
+    y: f32,
+    /// The same point, 0..1 of the picture.
+    p: [2]f32,
+    at: u64,
+    locked: bool,
+};
+
+const long_press_ns = 450 * std.time.ns_per_ms;
+const loupe_ns = 1500 * std.time.ns_per_ms;
+
+const App = struct {
+    glue: *main.Glue,
+    looper: *c.ALooper,
+    gpu: Gpu = .{},
+    camera: Camera,
+    input: ?*c.AInputQueue = null,
+    layout: Layout = undefined,
+    resumed: bool = false,
+    allowed: bool = false,
+    dirty: bool = true,
+    quit: bool = false,
+    /// A finger is on the shutter.
+    pressing: bool = false,
+    flash_until: u64 = 0,
+    first_frame_shown: bool = false,
+    /// The accelerometer, for which way up the phone is held.
+    sensors: ?*c.ASensorEventQueue = null,
+    accelerometer: ?*const c.ASensor = null,
+    /// How the phone is held: degrees clockwise from upright, in steps of 90.
+    turn: i32 = 0,
+    /// Gravity, smoothed (m/s²: x right, y up the screen, z out of it).
+    gravity: [3]f32 = .{ 0, 9.8, 0 },
+    settings: Settings = .{},
+    font: Font = .{},
+    env: ?jni.Env = null,
+    touch: ?Touch = null,
+    ring: ?Ring = null,
+    /// Manual focus: where the dial is (0 far .. 1 near), when it last went to the camera.
+    manual: bool = false,
+    dial_p: f32 = 0,
+    dial_sent: u64 = 0,
+    /// The zoomed-in view while focusing by hand: until when, and where (0..1 of the picture).
+    loupe_until: u64 = 0,
+    loupe_at: [2]f32 = .{ 0.5, 0.5 },
+    /// The dial showing, if one is, and the stop under its mark (fractional while dragged).
+    open: ?Control = null,
+    dial_pos: f32 = 0,
+    /// Set by hand (null: automatic).
+    iso: ?i32 = null,
+    shutter_ns: ?i64 = null,
+    balance: ?usize = null,
+    ev: f32 = 0,
+    /// The automatic half when only ISO or only shutter is set by hand (the app meters for it),
+    /// and the meter's reading when both are.
+    auto_iso: i32 = 100,
+    auto_ns: i64 = 10_000_000,
+    meter_ev: f32 = 0,
+    frames_seen: u32 = 0,
+    gallery: Gallery = .{},
+    /// The gallery is easing or flinging something.
+    gallery_busy: bool = false,
+    /// A finger is on the gallery button.
+    thumb_pressed: bool = false,
+    haptics: jni.Haptics = .{},
+
+    fn handleEvents(self: *App) void {
+        _ = self.glue.bell.take();
+        while (self.glue.events.pop()) |event| {
+            self.handle(event);
+            // Last: once counted, a waiting main thread may go on (and, after destroy, free glue).
+            self.glue.handled.add();
+            if (self.quit) return;
+        }
+    }
+
+    fn handle(self: *App, event: main.Event) void {
+        switch (event) {
+            .window_created => |window| {
+                self.since("window");
+                self.gpu.attach(window) catch |e| log.err("app: can't draw: {t}", .{e});
+                self.since("drawing set up");
+                if (!self.font.ready() and self.gpu.ready()) if (self.env) |env| {
+                    self.font.make(env, &self.gpu, 16 * self.glue.density) catch |e| log.err("app: no text: {t}", .{e});
+                    self.since("text ready");
+                };
+                self.layout = Layout.of(self.gpu.width, self.gpu.height, self.glue.density);
+                self.dirty = true;
+                self.draw();
+            },
+            .window_destroyed => {
+                self.gpu.dropFrames();
+                self.gpu.detach();
+            },
+            .window_redraw => {
+                self.dirty = true;
+                self.draw();
+            },
+            .input_created => |queue| {
+                c.AInputQueue_attachLooper(queue, self.looper, id_input, null, null);
+                self.input = queue;
+            },
+            .input_destroyed => {
+                if (self.input) |q| c.AInputQueue_detachLooper(q);
+                self.input = null;
+            },
+            .resumed => |allowed| {
+                self.since("in front");
+                self.resumed = true;
+                self.allowed = allowed;
+                self.listen(true);
+                if (allowed) self.openCamera();
+                // Photos may have been deleted elsewhere meanwhile.
+                if (self.first_frame_shown) if (self.env) |env| self.gallery.refresh(env);
+            },
+            .paused => {
+                self.resumed = false;
+                self.listen(false);
+                self.closeCamera();
+            },
+            .destroy => {
+                self.closeCamera();
+                if (self.sensors) |q| {
+                    _ = c.ASensorEventQueue_disableSensor(q, self.accelerometer);
+                    if (c.ASensorManager_getInstanceForPackage(package)) |m| _ = c.ASensorManager_destroyEventQueue(m, q);
+                    self.sensors = null;
+                }
+                if (self.input) |q| c.AInputQueue_detachLooper(q);
+                self.input = null;
+                self.gpu.detach();
+                _ = c.ALooper_removeFd(self.looper, self.glue.bell.fd);
+                _ = c.ALooper_removeFd(self.looper, self.camera.frames.fd);
+                if (library.isStarted()) _ = c.ALooper_removeFd(self.looper, library.ready.fd);
+                self.quit = true;
+            },
+        }
+    }
+
+    /// Starts or stops the accelerometer: about 15 readings a second while in front, 50 while
+    /// the level shows (so it moves smoothly).
+    fn listen(self: *App, on: bool) void {
+        if (self.sensors == null and on) {
+            const manager = c.ASensorManager_getInstanceForPackage(package) orelse return;
+            self.accelerometer = c.ASensorManager_getDefaultSensor(manager, c.ASENSOR_TYPE_ACCELEROMETER) orelse return;
+            self.sensors = c.ASensorManager_createEventQueue(manager, self.looper, id_sensor, null, null);
+        }
+        const q = self.sensors orelse return;
+        if (on) {
+            _ = c.ASensorEventQueue_disableSensor(q, self.accelerometer);
+            _ = c.ASensorEventQueue_registerSensor(q, self.accelerometer, if (self.settings.level) 20_000 else 66_667, 0);
+        } else {
+            _ = c.ASensorEventQueue_disableSensor(q, self.accelerometer);
+        }
+    }
+
+    fn handleSensor(self: *App) void {
+        const q = self.sensors orelse return;
+        var events: [8]c.ASensorEvent = undefined;
+        while (true) {
+            const n = c.ASensorEventQueue_getEvents(q, &events, events.len);
+            if (n <= 0) break;
+            for (events[0..@intCast(n)]) |e| {
+                const g = e.unnamed_0.unnamed_0.data;
+                for (0..3) |i| self.gravity[i] += (g[i] - self.gravity[i]) * 0.25;
+                if (turnOf(g[0], g[1], g[2], self.turn)) |t| self.turn = t;
+                if (self.settings.level) self.dirty = true;
+            }
+        }
+    }
+
+    fn openCamera(self: *App) void {
+        if (self.camera.isOpen()) return;
+        self.camera.raw_on = self.settings.raw;
+        // Focus starts automatic each time; exposure and white balance stay as they were set.
+        self.manual = false;
+        self.ring = null;
+        if (self.open == .focus) self.open = null;
+        self.camera.open() catch |e| {
+            log.err("app: camera didn't open: {t}", .{e});
+            return;
+        };
+        // Settings made on the other camera may be past this one's limits.
+        if (self.iso) |v| self.iso = std.math.clamp(v, camera_mod.iso_range[0], camera_mod.iso_range[1]);
+        if (self.shutter_ns) |v| self.shutter_ns = std.math.clamp(v, camera_mod.exposure_range[0], camera_mod.exposure_range[1]);
+        self.auto_iso = std.math.clamp(self.auto_iso, camera_mod.iso_range[0], camera_mod.iso_range[1]);
+        self.auto_ns = std.math.clamp(self.auto_ns, camera_mod.exposure_range[0], camera_mod.exposure_range[1]);
+        self.send(.none);
+        if (self.gallery.view != .closed) self.camera.pause();
+        self.since("camera open");
+    }
+
+    fn closeCamera(self: *App) void {
+        // The GPU's hold on camera buffers goes first, then the camera.
+        self.gpu.dropFrames();
+        self.camera.close();
+    }
+
+    /// Startup timings, until the first live picture is on screen.
+    fn since(self: *App, what: []const u8) void {
+        if (!self.first_frame_shown) log.info("app: {s} at {d:.0} ms", .{ what, log.ms(self.glue.created_at, log.now()) });
+    }
+
+    fn handleFrames(self: *App) void {
+        _ = self.camera.frames.take();
+        const image = self.camera.latest() orelse return;
+        if (!self.gpu.hasFrame()) self.since("first camera frame");
+        if (!self.gpu.ready()) {
+            c.AImage_delete(image);
+            return;
+        }
+        self.gpu.setFrame(image);
+        self.dirty = true;
+        self.frames_seen +%= 1;
+        if ((self.iso != null or self.shutter_ns != null) and self.frames_seen % 4 == 0) self.meter();
+    }
+
+    /// The app's own metering, for ISO or shutter priority (the camera has none): measures the
+    /// live picture and moves the automatic half a little towards a mid-grey average. With
+    /// both set by hand, just reads how far off that the picture is.
+    fn meter(self: *App) void {
+        const bright = self.gpu.measure(self.camera.orientation) orelse return;
+        const gamma = 2.2;
+        const target = std.math.pow(f32, 0.46, gamma) * std.math.pow(f32, 2, self.ev);
+        const now = @max(std.math.pow(f32, bright, gamma), 1e-4);
+        const off = std.math.log2(target / now);
+        if (self.iso != null and self.shutter_ns != null) {
+            self.meter_ev = -off;
+            return;
+        }
+        if (@abs(off) < 0.12) return;
+        const k = std.math.pow(f32, 2, std.math.clamp(off, -2, 2) * 0.6);
+        if (self.iso != null) {
+            // Handheld, automatic shutter stays at 1/4 s or faster.
+            const ns = @as(f32, @floatFromInt(self.auto_ns)) * k;
+            self.auto_ns = @intFromFloat(std.math.clamp(ns, @as(f32, @floatFromInt(camera_mod.exposure_range[0])), @min(@as(f32, @floatFromInt(camera_mod.exposure_range[1])), 250e6)));
+        } else {
+            const iso = @as(f32, @floatFromInt(self.auto_iso)) * k;
+            self.auto_iso = @intFromFloat(std.math.clamp(iso, @as(f32, @floatFromInt(camera_mod.iso_range[0])), @as(f32, @floatFromInt(camera_mod.iso_range[1]))));
+        }
+        self.send(.none);
+    }
+
+    /// Everything the camera should do now, from what's set.
+    fn controlsNow(self: *const App) camera_mod.Controls {
+        var out: camera_mod.Controls = .{};
+        if (self.manual) {
+            out.focus = .{ .manual = focus.diopters(self.dial_p) };
+        } else if (self.ring) |r| {
+            out.focus = .{ .point = r.p };
+            out.lock = r.locked;
+        }
+        out.exposure = if (self.iso == null and self.shutter_ns == null)
+            .{ .auto = @intFromFloat(@round(self.ev * 6)) }
+        else
+            .{ .manual = .{ .iso = self.iso orelse self.auto_iso, .ns = self.shutter_ns orelse self.auto_ns } };
+        out.awb = if (self.balance) |b| controls.balances[b].mode else controls.awb_auto;
+        return out;
+    }
+
+    fn send(self: *App, trigger: Camera.Trigger) void {
+        self.camera.apply(self.controlsNow(), trigger);
+        self.dirty = true;
+    }
+
+    /// A button in the row: opens its dial, or closes it if it's open.
+    fn tapChip(self: *App, control: Control) void {
+        if (self.open == control) {
+            self.open = null;
+            self.dirty = true;
+            return;
+        }
+        if (control == .focus and !self.camera.has_af) return;
+        // With ISO and shutter both set, exposure compensation has nothing to shift.
+        if (control == .ev and self.iso != null and self.shutter_ns != null) return;
+        self.open = control;
+        const s = self.camera.status;
+        self.dial_pos = @floatFromInt(switch (control) {
+            .iso => controls.nearestIso(self.iso orelse s.iso),
+            .shutter => controls.nearestShutter(self.shutter_ns orelse s.exposure_ns),
+            .wb => self.balance orelse 3,
+            .ev => controls.nearestEv(self.ev),
+            .focus => 0,
+        });
+        if (control == .focus and !self.manual) self.setManual(true);
+        self.dirty = true;
+    }
+
+    /// The dial's "A": that control back to automatic.
+    fn setAuto(self: *App, control: Control) void {
+        switch (control) {
+            .iso => self.iso = null,
+            .shutter => self.shutter_ns = null,
+            .wb => self.balance = null,
+            .ev => {
+                self.ev = 0;
+                self.dial_pos = @floatFromInt(controls.nearestEv(0));
+            },
+            .focus => {
+                self.open = null;
+                self.setManual(false);
+                return;
+            },
+        }
+        self.send(.none);
+    }
+
+    fn isAuto(self: *const App, control: Control) bool {
+        return switch (control) {
+            .iso => self.iso == null,
+            .shutter => self.shutter_ns == null,
+            .wb => self.balance == null,
+            .ev => self.ev == 0,
+            .focus => !self.manual,
+        };
+    }
+
+    /// The dial for `control` came to stop `i`.
+    fn setStop(self: *App, control: Control, i: usize) void {
+        const s = self.camera.status;
+        // Going from automatic to half manual: the other half starts where the camera had it.
+        if (self.iso == null and self.shutter_ns == null) {
+            self.auto_iso = @max(s.iso, camera_mod.iso_range[0]);
+            self.auto_ns = @max(s.exposure_ns, camera_mod.exposure_range[0]);
+        }
+        switch (control) {
+            .iso => self.iso = std.math.clamp(controls.isos[i], camera_mod.iso_range[0], camera_mod.iso_range[1]),
+            .shutter => self.shutter_ns = std.math.clamp(controls.shutterNs(i), camera_mod.exposure_range[0], camera_mod.exposure_range[1]),
+            .wb => self.balance = i,
+            .ev => self.ev = controls.evAt(i),
+            .focus => {},
+        }
+        self.send(.none);
+    }
+
+    fn handleInput(self: *App) void {
+        const queue = self.input orelse return;
+        var event: ?*c.AInputEvent = null;
+        while (c.AInputQueue_getEvent(queue, &event) >= 0) {
+            if (c.AInputQueue_preDispatchEvent(queue, event) != 0) continue;
+            const handled = self.onInput(event.?);
+            c.AInputQueue_finishEvent(queue, event, @intFromBool(handled));
+        }
+    }
+
+    fn onInput(self: *App, event: *c.AInputEvent) bool {
+        switch (c.AInputEvent_getType(event)) {
+            c.AINPUT_EVENT_TYPE_KEY => {
+                const code = c.AKeyEvent_getKeyCode(event);
+                if (code == c.AKEYCODE_BACK) {
+                    if (self.gallery.view == .closed) return false;
+                    if (c.AKeyEvent_getAction(event) == c.AKEY_EVENT_ACTION_UP) self.galleryBack();
+                    return true;
+                }
+                if (self.gallery.view != .closed) return false;
+                if (code != c.AKEYCODE_VOLUME_UP and code != c.AKEYCODE_VOLUME_DOWN and code != c.AKEYCODE_CAMERA) return false;
+                // Volume keys are a shutter, the way they are in most camera apps.
+                if (c.AKeyEvent_getAction(event) == c.AKEY_EVENT_ACTION_DOWN and c.AKeyEvent_getRepeatCount(event) == 0) self.shoot();
+                return true;
+            },
+            c.AINPUT_EVENT_TYPE_MOTION => {
+                if (self.gallery.view != .closed) {
+                    if (self.env) |env| self.gallery.onMotion(event, env, self.glue.activity.*.clazz, &self.gpu);
+                    if (self.gallery.view == .closed) self.leftGallery();
+                    self.dirty = true;
+                    return true;
+                }
+                const action = c.AMotionEvent_getAction(event) & c.AMOTION_EVENT_ACTION_MASK;
+                const x = c.AMotionEvent_getX(event, 0);
+                const y = c.AMotionEvent_getY(event, 0);
+                const l = self.layout;
+                const on = l.onShutter(x, y);
+                if (action == c.AMOTION_EVENT_ACTION_MOVE) self.touchMoved(x, y);
+                if (action == c.AMOTION_EVENT_ACTION_UP) self.touchUp();
+                if (action == c.AMOTION_EVENT_ACTION_UP or action == c.AMOTION_EVENT_ACTION_CANCEL) self.touch = null;
+                if (action == c.AMOTION_EVENT_ACTION_UP and self.thumb_pressed and Layout.near(x, y, l.thumb_x, l.shutter_y, l.thumb_r + 14 * l.dp)) self.openGallery();
+                if (action != c.AMOTION_EVENT_ACTION_DOWN and action != c.AMOTION_EVENT_ACTION_MOVE) self.thumb_pressed = false;
+                switch (action) {
+                    // The photo is taken as the finger lands, not when it lifts: that's the
+                    // fastest a press can be.
+                    c.AMOTION_EVENT_ACTION_DOWN => if (on) {
+                        self.pressing = true;
+                        self.shoot();
+                    } else if (Layout.near(x, y, l.switch_x, l.shutter_y, l.thumb_r + 14 * l.dp)) {
+                        self.flipCamera();
+                    } else if (Layout.near(x, y, l.thumb_x, l.shutter_y, l.thumb_r + 14 * l.dp)) {
+                        self.thumb_pressed = true;
+                    } else if (l.chipAt(x, y)) |control| {
+                        self.tapChip(control);
+                    } else if (self.open != null and l.dial.contains(x, y)) {
+                        const a = controls.autoButton(l.dial, l.dp);
+                        if (Layout.near(x, y, a[0], a[1], a[2] + 8 * l.dp)) {
+                            self.setAuto(self.open.?);
+                        } else {
+                            self.touch = .{ .on = .dial, .x = x, .y = y, .at = log.now() };
+                            if (self.open == .focus) self.loupe_until = log.now() + loupe_ns;
+                        }
+                    } else if (l.inPreview(x, y) != null) {
+                        self.touch = .{ .on = .preview, .x = x, .y = y, .at = log.now() };
+                    } else if (Layout.near(x, y, self.layout.grid_x, self.layout.buttons_y, self.layout.button_r)) {
+                        self.settings.grid = !self.settings.grid;
+                        self.saveSettings();
+                    } else if (self.camera.can_raw and Layout.near(x, y, l.raw_x, l.buttons_y, l.button_r)) {
+                        self.toggleRaw();
+                    } else if (Layout.near(x, y, self.layout.level_x, self.layout.buttons_y, self.layout.button_r)) {
+                        self.settings.level = !self.settings.level;
+                        self.saveSettings();
+                        if (self.resumed) self.listen(true);
+                    },
+                    c.AMOTION_EVENT_ACTION_UP, c.AMOTION_EVENT_ACTION_CANCEL => self.pressing = false,
+                    c.AMOTION_EVENT_ACTION_MOVE => if (self.pressing and !on) {
+                        self.pressing = false;
+                    },
+                    else => {},
+                }
+                self.dirty = true;
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    fn touchMoved(self: *App, x: f32, y: f32) void {
+        if (self.touch == null) return;
+        const touch = &self.touch.?;
+        switch (touch.on) {
+            .dial => {
+                const control = self.open orelse return;
+                const dx = x - touch.x;
+                touch.x = x;
+                self.dirty = true;
+                if (control == .focus) {
+                    // The ruler follows the finger: dragging it left brings nearer distances
+                    // under the mark.
+                    const travel = self.layout.dial.w * 1.6;
+                    self.dial_p = std.math.clamp(self.dial_p - dx / travel, 0, 1);
+                    self.loupe_until = log.now() + loupe_ns;
+                    const now = log.now();
+                    if (now - self.dial_sent > 25 * std.time.ns_per_ms) self.sendManual();
+                    return;
+                }
+                const last: f32 = @floatFromInt(controls.stops(control) - 1);
+                const before = @round(self.dial_pos);
+                self.dial_pos = std.math.clamp(self.dial_pos - dx / (controls.step_dp * self.layout.dp), 0, last);
+                const after = @round(self.dial_pos);
+                if (after != before) {
+                    self.setStop(control, @intFromFloat(after));
+                    self.feel(jni.Haptics.tick);
+                }
+            },
+            .preview => {
+                const dx = x - touch.x;
+                const dy = y - touch.y;
+                const slop = 10 * self.layout.dp;
+                if (dx * dx + dy * dy > slop * slop) touch.moved = true;
+            },
+            .other => {},
+        }
+    }
+
+    fn touchUp(self: *App) void {
+        const touch = self.touch orelse return;
+        switch (touch.on) {
+            .dial => if (self.open == .focus) self.sendManual() else {
+                self.dial_pos = @round(self.dial_pos);
+            },
+            .preview => if (!touch.moved and !touch.held) self.tap(touch.x, touch.y),
+            .other => {},
+        }
+    }
+
+    /// A finger held still on the picture: focus and exposure locked there.
+    fn checkLongPress(self: *App) void {
+        if (self.touch == null) return;
+        const t = &self.touch.?;
+        if (t.on != .preview or t.moved or t.held or self.open == .focus) return;
+        if (log.now() - t.at < long_press_ns) return;
+        t.held = true;
+        const p = self.layout.inPreview(t.x, t.y) orelse return;
+        self.manual = false;
+        self.ring = .{ .x = t.x, .y = t.y, .p = p, .at = log.now(), .locked = true };
+        self.send(.start);
+    }
+
+    /// A tap on the picture: focus there (and expose for it); a tap on the ring again goes
+    /// back to automatic. With the focus dial open, it moves the loupe there instead.
+    fn tap(self: *App, x: f32, y: f32) void {
+        const p = self.layout.inPreview(x, y) orelse return;
+        if (self.open == .focus) {
+            self.loupe_at = p;
+            self.loupe_until = log.now() + loupe_ns;
+            self.dirty = true;
+            return;
+        }
+        if (self.ring) |r| if (Layout.near(x, y, r.x, r.y, 40 * self.layout.dp)) {
+            self.ring = null;
+            self.send(.cancel);
+            return;
+        };
+        self.manual = false;
+        self.ring = .{ .x = x, .y = y, .p = p, .at = log.now(), .locked = false };
+        self.send(.start);
+    }
+
+    /// Manual focus on or off. On, the dial starts where the autofocus had the lens.
+    fn setManual(self: *App, on: bool) void {
+        self.manual = on;
+        self.ring = null;
+        if (on) {
+            self.dial_p = focus.position(self.camera.status.focus());
+            self.sendManual();
+            self.loupe_until = log.now() + loupe_ns;
+        } else {
+            self.send(.cancel);
+        }
+        self.dirty = true;
+    }
+
+    fn sendManual(self: *App) void {
+        self.send(.none);
+        self.dial_sent = log.now();
+    }
+
+    fn feel(self: *App, kind: i32) void {
+        if (self.env) |env| self.haptics.feel(env, self.glue.activity.*.clazz, kind);
+    }
+
+    /// Raw (DNG) photos on or off: the camera opens again with or without its raw output.
+    fn toggleRaw(self: *App) void {
+        self.settings.raw = !self.settings.raw;
+        self.saveSettings();
+        if (self.resumed and self.allowed) {
+            self.closeCamera();
+            self.openCamera();
+        }
+        self.feel(jni.Haptics.tick);
+        self.dirty = true;
+    }
+
+    /// Front camera to back, or back to front.
+    fn flipCamera(self: *App) void {
+        if (!self.resumed or !self.allowed) return;
+        self.closeCamera();
+        self.camera.front = !self.camera.front;
+        self.open = null;
+        self.openCamera();
+        self.feel(jni.Haptics.click);
+        self.dirty = true;
+    }
+
+    fn openGallery(self: *App) void {
+        const env = self.env orelse return;
+        self.thumb_pressed = false;
+        self.pressing = false;
+        self.touch = null;
+        self.camera.pause();
+        self.gallery.open(env, self.gpu.width, self.gpu.height, self.layout.dp);
+        self.dirty = true;
+    }
+
+    fn galleryBack(self: *App) void {
+        _ = self.gallery.back(&self.gpu);
+        if (self.gallery.view == .closed) self.leftGallery();
+        self.dirty = true;
+    }
+
+    /// Back to the camera: the live picture starts again.
+    fn leftGallery(self: *App) void {
+        if (self.camera.isOpen()) self.send(.none);
+        self.dirty = true;
+    }
+
+    fn handleLibrary(self: *App) void {
+        if (!self.gpu.ready()) {
+            // Nowhere to put them: let them go (they're asked for again when needed).
+            _ = library.ready.take();
+            while (library.take()) |d| std.heap.c_allocator.free(d.pixels);
+            self.gallery.asked.clearRetainingCapacity();
+            return;
+        }
+        if (self.gallery.receive(&self.gpu)) self.dirty = true;
+    }
+
+    fn saveSettings(self: *App) void {
+        if (self.glue.activity.*.internalDataPath) |dir| self.settings.save(dir);
+    }
+
+    fn shoot(self: *App) void {
+        if (!self.camera.shoot(self.turn)) return;
+        self.feel(jni.Haptics.click);
+        self.flash_until = log.now() + flash_ns;
+        self.dirty = true;
+    }
+
+    fn animating(self: *const App) bool {
+        const now = log.now();
+        return self.gallery_busy or now < self.flash_until or (self.open == .focus and now < self.loupe_until + 100 * std.time.ns_per_ms);
+    }
+
+    fn draw(self: *App) void {
+        if (!self.gpu.ready() or !self.dirty) return;
+        const l = self.layout;
+        self.gpu.begin();
+        if (self.gallery.view != .closed) {
+            self.gallery.draw(&self.gpu, &self.font);
+            self.gpu.end();
+            self.dirty = self.animating();
+            return;
+        }
+        const texel = [2]f32{ 1.0 / @as(f32, camera_mod.preview_w), 1.0 / @as(f32, camera_mod.preview_h) };
+        self.gpu.drawFrame(l.preview, self.camera.orientation, texel, .{ .peaking = self.open == .focus, .mirror = self.camera.front });
+        const now = log.now();
+        if (now < self.flash_until) {
+            const left: f32 = @as(f32, @floatFromInt(self.flash_until - now)) / flash_ns;
+            self.gpu.shape(l.preview, 0, 0, .{ 0, 0, 0, 0.85 * left });
+        }
+        if (self.settings.grid) overlay.grid(&self.gpu, l.preview, l.dp);
+        if (self.settings.level) if (overlay.levelOf(self.gravity, self.turn)) |lv| overlay.level(&self.gpu, l.preview, l.dp, lv);
+        overlay.levelIcon(&self.gpu, l.level_x, l.buttons_y, l.dp, self.settings.level);
+        overlay.gridIcon(&self.gpu, l.grid_x, l.buttons_y, l.dp, self.settings.grid);
+        if (self.camera.can_raw) self.drawRawButton();
+        if (self.ring) |r| focus.ring(&self.gpu, &self.font, r.x, r.y, l.dp, @floatCast(log.ms(r.at, now)), self.camera.status.afState(), r.locked);
+        if (self.open) |control| {
+            if (control == .focus) {
+                focus.dial(&self.gpu, &self.font, l.dial, self.dial_p, l.dp);
+                controls.drawAuto(&self.gpu, &self.font, l.dial, false, l.dp);
+                if (now < self.loupe_until) self.drawLoupe(texel);
+            } else {
+                controls.stopDial(&self.gpu, &self.font, l.dial, control, self.dial_pos, self.isAuto(control), l.dp);
+            }
+        }
+        self.drawChips();
+        self.drawThumb();
+        self.gpu.circle(l.switch_x, l.shutter_y, l.thumb_r, 0, .{ 1, 1, 1, 0.14 });
+        overlay.switchIcon(&self.gpu, l.switch_x, l.shutter_y, l.dp, white);
+        self.gpu.circle(l.shutter_x, l.shutter_y, l.shutter_r, 4 * l.dp, white);
+        self.gpu.circle(l.shutter_x, l.shutter_y, l.shutter_r - (if (self.pressing) 10 * l.dp else 7 * l.dp), 0, if (self.pressing) pressed_grey else white);
+        self.gpu.end();
+        if (!self.first_frame_shown and self.gpu.hasFrame()) {
+            self.first_frame_shown = true;
+            log.info("app: first live picture on screen {d:.0} ms after start", .{log.ms(self.glue.created_at, log.now())});
+            if (self.env) |env| self.gallery.refresh(env);
+        }
+        self.dirty = self.animating();
+    }
+
+    /// "RAW" in a small box: filled yellow when DNGs are being saved too.
+    fn drawRawButton(self: *App) void {
+        const l = self.layout;
+        const box: Rect = .{ .x = l.raw_x - 21 * l.dp, .y = l.buttons_y - 12 * l.dp, .w = 42 * l.dp, .h = 24 * l.dp };
+        if (self.settings.raw) {
+            self.gpu.shape(box, 6 * l.dp, 0, overlay.yellow);
+            self.font.center(&self.gpu, "RAW", l.raw_x, l.buttons_y + 4.5 * l.dp, 12 * l.dp, .{ 0, 0, 0, 1 });
+        } else {
+            self.gpu.shape(box, 6 * l.dp, 1.5 * l.dp, white);
+            self.font.center(&self.gpu, "RAW", l.raw_x, l.buttons_y + 4.5 * l.dp, 12 * l.dp, white);
+        }
+    }
+
+    /// The gallery button: the newest photo, in a rounded square.
+    fn drawThumb(self: *App) void {
+        const l = self.layout;
+        const r = l.thumb_r * (if (self.thumb_pressed) @as(f32, 0.92) else 1);
+        const box: Rect = .{ .x = l.thumb_x - r, .y = l.shutter_y - r, .w = r * 2, .h = r * 2 };
+        if (self.gallery.newest()) |t| {
+            self.gpu.photo(t.tex, box, gallery_mod.squareUv(t), 12 * l.dp, 1, 0);
+        } else {
+            self.gpu.shape(box, 12 * l.dp, 0, .{ 0.14, 0.14, 0.14, 1 });
+        }
+        self.gpu.shape(box, 12 * l.dp, 1.5 * l.dp, .{ 1, 1, 1, 0.85 });
+    }
+
+    /// The row of controls: each shows its value, yellow when set by hand.
+    fn drawChips(self: *App) void {
+        const l = self.layout;
+        const s = &self.camera.status;
+        const both = self.iso != null and self.shutter_ns != null;
+        const w = l.preview.w / 5 - 6 * l.dp;
+        var buf: [5][24]u8 = undefined;
+        const iso_now = self.iso orelse (if (self.shutter_ns != null) self.auto_iso else @atomicLoad(i32, &s.iso, .monotonic));
+        const ns_now = self.shutter_ns orelse (if (self.iso != null) self.auto_ns else @atomicLoad(i64, &s.exposure_ns, .monotonic));
+        const chips = [5]controls.Chip{
+            .{ .caption = "ISO", .value = std.fmt.bufPrint(&buf[0], "{d}", .{iso_now}) catch "", .manual = self.iso != null, .open = self.open == .iso },
+            .{ .caption = "SHUTTER", .value = controls.shutterLabel(&buf[1], @as(f64, @floatFromInt(@max(ns_now, 1))) / 1e9), .manual = self.shutter_ns != null, .open = self.open == .shutter },
+            .{ .caption = "FOCUS", .value = if (!self.camera.has_af) "FIXED" else if (self.manual) "MF" else "AF", .manual = self.manual, .open = self.open == .focus, .dim = !self.camera.has_af },
+            .{ .caption = "WB", .value = if (self.balance) |b| std.fmt.bufPrint(&buf[3], "{d}K", .{controls.balances[b].kelvin}) catch "" else "AUTO", .manual = self.balance != null, .open = self.open == .wb },
+            if (both)
+                .{ .caption = "METER", .value = controls.evLabel(&buf[4], self.meter_ev), .manual = false, .open = false }
+            else
+                .{ .caption = "EV", .value = controls.evLabel(&buf[4], self.ev), .manual = self.ev != 0, .open = self.open == .ev },
+        };
+        for (chips, 0..) |chip, i| controls.chip(&self.gpu, &self.font, l.chipX(@enumFromInt(i)), l.bar_y, w, l.dp, chip);
+    }
+
+    /// A square of the picture around `loupe_at`, about four times bigger, near the top.
+    fn drawLoupe(self: *App, texel: [2]f32) void {
+        const l = self.layout;
+        const size = 170 * l.dp;
+        const r: Rect = .{ .x = l.preview.x + (l.preview.w - size) / 2, .y = l.preview.y + 20 * l.dp, .w = size, .h = size };
+        const zoom = 4.0;
+        const cw = size / l.preview.w / zoom;
+        const ch = size / l.preview.h / zoom;
+        const cx = std.math.clamp(self.loupe_at[0], cw / 2, 1 - cw / 2);
+        const cy = std.math.clamp(self.loupe_at[1], ch / 2, 1 - ch / 2);
+        self.gpu.drawFrame(r, self.camera.orientation, texel, .{ .crop = .{ cx, cy, cw, ch }, .peaking = true, .radius = 14 * l.dp });
+        self.gpu.shape(r, 14 * l.dp, 1.5 * l.dp, .{ 1, 1, 1, 0.9 });
+    }
+};
+
+pub fn run(glue: *main.Glue) void {
+    const looper = c.ALooper_prepare(c.ALOOPER_PREPARE_ALLOW_NON_CALLBACKS) orelse {
+        log.err("app: no looper", .{});
+        return;
+    };
+    var self = App{
+        .glue = glue,
+        .looper = looper,
+        .camera = Camera.init() catch {
+            log.err("app: no camera bell", .{});
+            return;
+        },
+    };
+    defer self.camera.frames.close();
+    self.env = jni.attach(glue.activity.*.vm) catch null;
+    defer if (self.env != null) jni.detach(glue.activity.*.vm);
+    if (glue.activity.*.internalDataPath) |dir| self.settings = Settings.load(dir);
+    _ = c.ALooper_addFd(looper, glue.bell.fd, id_events, c.ALOOPER_EVENT_INPUT, null, null);
+    _ = c.ALooper_addFd(looper, self.camera.frames.fd, id_frames, c.ALOOPER_EVENT_INPUT, null, null);
+    if (library.isStarted()) _ = c.ALooper_addFd(looper, library.ready.fd, id_library, c.ALOOPER_EVENT_INPUT, null, null);
+
+    while (!self.quit) {
+        // Sleep until something happens, unless an animation is running; then take everything
+        // that's waiting and draw once.
+        // A finger held on the picture may become a long press: look again soon.
+        var timeout: c_int = if (self.animating()) 0 else if (self.touch != null) 30 else -1;
+        while (!self.quit) {
+            var fd: c_int = 0;
+            var events: c_int = 0;
+            var data: ?*anyopaque = null;
+            const id = c.ALooper_pollOnce(timeout, &fd, &events, &data);
+            timeout = 0;
+            if (id < 0) break;
+            switch (id) {
+                id_events => self.handleEvents(),
+                id_input => self.handleInput(),
+                id_frames => self.handleFrames(),
+                id_sensor => self.handleSensor(),
+                id_library => self.handleLibrary(),
+                else => {},
+            }
+        }
+        if (!self.quit) {
+            self.checkLongPress();
+            self.gallery_busy = self.gallery.view != .closed and self.gallery.tick();
+            if (self.animating()) self.dirty = true;
+            self.draw();
+        }
+    }
+}

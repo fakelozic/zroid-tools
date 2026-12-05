@@ -1,0 +1,557 @@
+//! Drawing, with EGL and OpenGL ES 3: the camera's live frames straight from its buffers (no
+//! copies: each buffer is wrapped as a texture once and reused), and the controls as shapes
+//! worked out per pixel (circles and rounded boxes with soft edges).
+
+const std = @import("std");
+const c = @import("c");
+const log = @import("log.zig");
+
+const TEXTURE_EXTERNAL = 0x8D65; // GL_TEXTURE_EXTERNAL_OES
+
+pub const Rect = struct {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+
+    pub fn contains(r: Rect, x: f32, y: f32) bool {
+        return x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h;
+    }
+};
+
+pub const Color = [4]f32;
+
+/// How a live frame is drawn.
+pub const FrameStyle = struct {
+    /// The part of the picture shown: centre (0..1 across and down, as on screen) and size.
+    crop: [4]f32 = .{ 0.5, 0.5, 1, 1 },
+    /// Sharp edges glow green, to show what's in focus.
+    peaking: bool = false,
+    /// Rounded corners.
+    radius: f32 = 0,
+    /// Flipped left to right, as on screen (the front camera, like a mirror).
+    mirror: bool = false,
+};
+
+/// A camera buffer and the EGL image made from it.
+const Wrapped = struct {
+    buffer: *c.AHardwareBuffer,
+    image: c.EGLImageKHR,
+};
+
+pub const Gpu = struct {
+    display: c.EGLDisplay = null,
+    config: c.EGLConfig = null,
+    context: c.EGLContext = null,
+    surface: c.EGLSurface = null,
+    width: f32 = 0,
+    height: f32 = 0,
+
+    vbo: c.GLuint = 0,
+    preview_prog: c.GLuint = 0,
+    preview_screen: c.GLint = 0,
+    preview_rect: c.GLint = 0,
+    preview_turn: c.GLint = 0,
+    preview_crop: c.GLint = 0,
+    preview_peaking: c.GLint = 0,
+    preview_texel: c.GLint = 0,
+    preview_radius: c.GLint = 0,
+    preview_mirror: c.GLint = 0,
+    glyph_prog: c.GLuint = 0,
+    glyph_screen: c.GLint = 0,
+    glyph_rect: c.GLint = 0,
+    glyph_uv: c.GLint = 0,
+    glyph_color: c.GLint = 0,
+    shape_prog: c.GLuint = 0,
+    shape_screen: c.GLint = 0,
+    shape_rect: c.GLint = 0,
+    shape_radius: c.GLint = 0,
+    shape_stroke: c.GLint = 0,
+    shape_angle: c.GLint = 0,
+    shape_color: c.GLint = 0,
+    image_prog: c.GLuint = 0,
+    image_screen: c.GLint = 0,
+    image_rect: c.GLint = 0,
+    image_uv: c.GLint = 0,
+    image_radius: c.GLint = 0,
+    image_alpha: c.GLint = 0,
+    image_angle: c.GLint = 0,
+    frame_texture: c.GLuint = 0,
+    meter_fbo: c.GLuint = 0,
+    meter_texture: c.GLuint = 0,
+
+    /// The live frame on screen, held until the next replaces it.
+    frame: ?*c.AImage = null,
+    wrapped: [8]?Wrapped = @splat(null),
+    next_slot: usize = 0,
+
+    pub fn ready(self: *const Gpu) bool {
+        return self.surface != null;
+    }
+
+    /// Draws into `window` from now on (made the first time: EGL, the shaders).
+    pub fn attach(self: *Gpu, window: *c.ANativeWindow) !void {
+        if (self.display == null) try self.start();
+        self.surface = c.eglCreateWindowSurface(self.display, self.config, window, null);
+        if (self.surface == null) return error.Surface;
+        if (c.eglMakeCurrent(self.display, self.surface, self.surface, self.context) == 0) return error.MakeCurrent;
+        if (self.vbo == 0) try self.build();
+        var w: c.EGLint = 0;
+        var h: c.EGLint = 0;
+        _ = c.eglQuerySurface(self.display, self.surface, c.EGL_WIDTH, &w);
+        _ = c.eglQuerySurface(self.display, self.surface, c.EGL_HEIGHT, &h);
+        self.width = @floatFromInt(w);
+        self.height = @floatFromInt(h);
+    }
+
+    /// The window is going away: stop drawing into it (EGL and the shaders stay).
+    pub fn detach(self: *Gpu) void {
+        if (self.surface == null) return;
+        _ = c.eglMakeCurrent(self.display, null, null, self.context);
+        _ = c.eglDestroySurface(self.display, self.surface);
+        self.surface = null;
+    }
+
+    fn start(self: *Gpu) !void {
+        self.display = c.eglGetDisplay(null);
+        if (self.display == null or c.eglInitialize(self.display, null, null) == 0) return error.Egl;
+        const attribs = [_]c.EGLint{
+            c.EGL_RENDERABLE_TYPE, c.EGL_OPENGL_ES3_BIT_KHR,
+            c.EGL_SURFACE_TYPE,    c.EGL_WINDOW_BIT,
+            c.EGL_RED_SIZE,        8,
+            c.EGL_GREEN_SIZE,      8,
+            c.EGL_BLUE_SIZE,       8,
+            c.EGL_NONE,
+        };
+        var n: c.EGLint = 0;
+        if (c.eglChooseConfig(self.display, &attribs, &self.config, 1, &n) == 0 or n == 0) return error.Egl;
+        const context_attribs = [_]c.EGLint{ c.EGL_CONTEXT_CLIENT_VERSION, 3, c.EGL_NONE };
+        self.context = c.eglCreateContext(self.display, self.config, null, &context_attribs);
+        if (self.context == null) return error.Egl;
+    }
+
+    fn build(self: *Gpu) !void {
+        const quad = [_]f32{ 0, 0, 1, 0, 0, 1, 1, 1 };
+        c.glGenBuffers(1, &self.vbo);
+        c.glBindBuffer(c.GL_ARRAY_BUFFER, self.vbo);
+        c.glBufferData(c.GL_ARRAY_BUFFER, @sizeOf(@TypeOf(quad)), &quad, c.GL_STATIC_DRAW);
+        c.glEnableVertexAttribArray(0);
+        c.glVertexAttribPointer(0, 2, c.GL_FLOAT, c.GL_FALSE, 0, null);
+
+        self.preview_prog = try program(vertex_shader, preview_fragment);
+        self.preview_screen = c.glGetUniformLocation(self.preview_prog, "screen");
+        self.preview_rect = c.glGetUniformLocation(self.preview_prog, "rect");
+        self.preview_turn = c.glGetUniformLocation(self.preview_prog, "turn");
+        self.preview_crop = c.glGetUniformLocation(self.preview_prog, "crop");
+        self.preview_peaking = c.glGetUniformLocation(self.preview_prog, "peaking");
+        self.preview_texel = c.glGetUniformLocation(self.preview_prog, "texel");
+        self.preview_radius = c.glGetUniformLocation(self.preview_prog, "radius");
+        self.preview_mirror = c.glGetUniformLocation(self.preview_prog, "mirror");
+        self.glyph_prog = try program(vertex_shader, glyph_fragment);
+        self.glyph_screen = c.glGetUniformLocation(self.glyph_prog, "screen");
+        self.glyph_rect = c.glGetUniformLocation(self.glyph_prog, "rect");
+        self.glyph_uv = c.glGetUniformLocation(self.glyph_prog, "uv");
+        self.glyph_color = c.glGetUniformLocation(self.glyph_prog, "color");
+        self.shape_prog = try program(vertex_shader, shape_fragment);
+        self.shape_screen = c.glGetUniformLocation(self.shape_prog, "screen");
+        self.shape_rect = c.glGetUniformLocation(self.shape_prog, "rect");
+        self.shape_radius = c.glGetUniformLocation(self.shape_prog, "radius");
+        self.shape_stroke = c.glGetUniformLocation(self.shape_prog, "stroke");
+        self.shape_color = c.glGetUniformLocation(self.shape_prog, "color");
+        self.shape_angle = c.glGetUniformLocation(self.shape_prog, "angle");
+        self.image_prog = try program(vertex_shader, image_fragment);
+        self.image_screen = c.glGetUniformLocation(self.image_prog, "screen");
+        self.image_rect = c.glGetUniformLocation(self.image_prog, "rect");
+        self.image_uv = c.glGetUniformLocation(self.image_prog, "uv");
+        self.image_radius = c.glGetUniformLocation(self.image_prog, "radius");
+        self.image_alpha = c.glGetUniformLocation(self.image_prog, "alpha");
+        self.image_angle = c.glGetUniformLocation(self.image_prog, "angle");
+
+        c.glGenTextures(1, &self.frame_texture);
+        c.glBindTexture(TEXTURE_EXTERNAL, self.frame_texture);
+        c.glTexParameteri(TEXTURE_EXTERNAL, c.GL_TEXTURE_MIN_FILTER, c.GL_LINEAR);
+        c.glTexParameteri(TEXTURE_EXTERNAL, c.GL_TEXTURE_MAG_FILTER, c.GL_LINEAR);
+        c.glTexParameteri(TEXTURE_EXTERNAL, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
+        c.glTexParameteri(TEXTURE_EXTERNAL, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
+
+        c.glEnable(c.GL_BLEND);
+        c.glBlendFunc(c.GL_ONE, c.GL_ONE_MINUS_SRC_ALPHA);
+    }
+
+    /// Shows `image` (a live frame) from now on; the one before goes back to the camera.
+    pub fn setFrame(self: *Gpu, image: *c.AImage) void {
+        var buffer: ?*c.AHardwareBuffer = null;
+        if (c.AImage_getHardwareBuffer(image, &buffer) != c.AMEDIA_OK or buffer == null or self.surface == null) {
+            c.AImage_delete(image);
+            return;
+        }
+        const egl_image = self.wrap(buffer.?) orelse {
+            c.AImage_delete(image);
+            return;
+        };
+        c.glBindTexture(TEXTURE_EXTERNAL, self.frame_texture);
+        c.glEGLImageTargetTexture2DOES(TEXTURE_EXTERNAL, egl_image);
+        if (self.frame) |old| c.AImage_delete(old);
+        self.frame = image;
+    }
+
+    fn wrap(self: *Gpu, buffer: *c.AHardwareBuffer) ?c.EGLImageKHR {
+        for (self.wrapped) |w| if (w) |found| if (found.buffer == buffer) return found.image;
+        const client = c.eglGetNativeClientBufferANDROID(buffer);
+        const attribs = [_]c.EGLint{ c.EGL_IMAGE_PRESERVED_KHR, c.EGL_TRUE, c.EGL_NONE };
+        const image = c.eglCreateImageKHR(self.display, null, c.EGL_NATIVE_BUFFER_ANDROID, client, &attribs);
+        if (image == null) {
+            log.err("gpu: can't wrap a camera buffer", .{});
+            return null;
+        }
+        if (self.wrapped[self.next_slot]) |old| _ = c.eglDestroyImageKHR(self.display, old.image);
+        self.wrapped[self.next_slot] = .{ .buffer = buffer, .image = image };
+        self.next_slot = (self.next_slot + 1) % self.wrapped.len;
+        return image;
+    }
+
+    /// Gives every camera buffer back (before the camera closes).
+    pub fn dropFrames(self: *Gpu) void {
+        if (self.frame) |f| c.AImage_delete(f);
+        self.frame = null;
+        for (&self.wrapped) |*w| if (w.*) |found| {
+            _ = c.eglDestroyImageKHR(self.display, found.image);
+            w.* = null;
+        };
+    }
+
+    pub fn hasFrame(self: *const Gpu) bool {
+        return self.frame != null;
+    }
+
+    pub fn begin(self: *Gpu) void {
+        c.glViewport(0, 0, @intFromFloat(self.width), @intFromFloat(self.height));
+        c.glClearColor(0, 0, 0, 1);
+        c.glClear(c.GL_COLOR_BUFFER_BIT);
+    }
+
+    pub fn end(self: *Gpu) void {
+        _ = c.eglSwapBuffers(self.display, self.surface);
+    }
+
+    /// The live frame in `r`, turned by `degrees` (the sensor's orientation) to stand upright.
+    /// `texel` is one camera pixel in texture units (for edge finding).
+    pub fn drawFrame(self: *Gpu, r: Rect, degrees: i32, texel: [2]f32, style: FrameStyle) void {
+        if (self.frame == null) return;
+        c.glUseProgram(self.preview_prog);
+        c.glUniform2f(self.preview_screen, self.width, self.height);
+        c.glUniform4f(self.preview_rect, r.x, r.y, r.w, r.h);
+        c.glUniform1i(self.preview_turn, @divFloor(@mod(degrees, 360), 90));
+        c.glUniform4f(self.preview_crop, style.crop[0], style.crop[1], style.crop[2], style.crop[3]);
+        c.glUniform1i(self.preview_peaking, @intFromBool(style.peaking));
+        c.glUniform2f(self.preview_texel, texel[0], texel[1]);
+        c.glUniform1f(self.preview_radius, style.radius);
+        c.glUniform1i(self.preview_mirror, @intFromBool(style.mirror));
+        c.glActiveTexture(c.GL_TEXTURE0);
+        c.glBindTexture(TEXTURE_EXTERNAL, self.frame_texture);
+        c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
+    }
+
+    /// How bright the live frame is: its mean (0..1, as displayed), the middle counting twice.
+    /// For the app's own exposure metering. Draws it small off screen and reads that back.
+    pub fn measure(self: *Gpu, degrees: i32) ?f32 {
+        if (self.frame == null or self.surface == null) return null;
+        const mw = 64;
+        const mh = 48;
+        if (self.meter_fbo == 0) {
+            c.glGenTextures(1, &self.meter_texture);
+            c.glBindTexture(c.GL_TEXTURE_2D, self.meter_texture);
+            c.glTexImage2D(c.GL_TEXTURE_2D, 0, c.GL_RGBA8, mw, mh, 0, c.GL_RGBA, c.GL_UNSIGNED_BYTE, null);
+            c.glGenFramebuffers(1, &self.meter_fbo);
+            c.glBindFramebuffer(c.GL_FRAMEBUFFER, self.meter_fbo);
+            c.glFramebufferTexture2D(c.GL_FRAMEBUFFER, c.GL_COLOR_ATTACHMENT0, c.GL_TEXTURE_2D, self.meter_texture, 0);
+        }
+        c.glBindFramebuffer(c.GL_FRAMEBUFFER, self.meter_fbo);
+        defer c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
+        c.glViewport(0, 0, mw, mh);
+        // Upside down here doesn't matter: only the middle is weighted, and it's symmetric.
+        const w = self.width;
+        const h = self.height;
+        self.width = mw;
+        self.height = mh;
+        self.drawFrame(.{ .x = 0, .y = 0, .w = mw, .h = mh }, degrees, .{ 0, 0 }, .{});
+        self.width = w;
+        self.height = h;
+        var px: [mw * mh * 4]u8 = undefined;
+        c.glReadPixels(0, 0, mw, mh, c.GL_RGBA, c.GL_UNSIGNED_BYTE, &px);
+        var sum: f32 = 0;
+        var weights: f32 = 0;
+        for (0..mh) |y| for (0..mw) |x| {
+            const i = (y * mw + x) * 4;
+            const luma = 0.299 * @as(f32, @floatFromInt(px[i])) + 0.587 * @as(f32, @floatFromInt(px[i + 1])) + 0.114 * @as(f32, @floatFromInt(px[i + 2]));
+            const middle = x >= mw / 4 and x < mw * 3 / 4 and y >= mh / 4 and y < mh * 3 / 4;
+            const k: f32 = if (middle) 2 else 1;
+            sum += luma * k;
+            weights += k;
+        };
+        return sum / weights / 255;
+    }
+
+    /// A texture of coverage (one byte a pixel, rows `stride` apart), with mipmaps: for text.
+    pub fn uploadCoverage(self: *Gpu, w: i32, h: i32, stride: i32, pixels: [*]const u8) c.GLuint {
+        _ = self;
+        var t: c.GLuint = 0;
+        c.glGenTextures(1, &t);
+        c.glBindTexture(c.GL_TEXTURE_2D, t);
+        c.glPixelStorei(c.GL_UNPACK_ALIGNMENT, 1);
+        c.glPixelStorei(c.GL_UNPACK_ROW_LENGTH, stride);
+        c.glTexImage2D(c.GL_TEXTURE_2D, 0, c.GL_R8, w, h, 0, c.GL_RED, c.GL_UNSIGNED_BYTE, pixels);
+        c.glPixelStorei(c.GL_UNPACK_ROW_LENGTH, 0);
+        c.glGenerateMipmap(c.GL_TEXTURE_2D);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MIN_FILTER, c.GL_LINEAR_MIPMAP_LINEAR);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MAG_FILTER, c.GL_LINEAR);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
+        return t;
+    }
+
+    /// A texture of colour (RGBA, premultiplied, rows `stride` bytes apart), with mipmaps: photos.
+    pub fn uploadImage(self: *Gpu, w: u32, h: u32, stride: u32, pixels: [*]const u8) c.GLuint {
+        _ = self;
+        var t: c.GLuint = 0;
+        c.glGenTextures(1, &t);
+        c.glBindTexture(c.GL_TEXTURE_2D, t);
+        c.glPixelStorei(c.GL_UNPACK_ALIGNMENT, 4);
+        c.glPixelStorei(c.GL_UNPACK_ROW_LENGTH, @intCast(stride / 4));
+        c.glTexImage2D(c.GL_TEXTURE_2D, 0, c.GL_RGBA8, @intCast(w), @intCast(h), 0, c.GL_RGBA, c.GL_UNSIGNED_BYTE, pixels);
+        c.glPixelStorei(c.GL_UNPACK_ROW_LENGTH, 0);
+        c.glGenerateMipmap(c.GL_TEXTURE_2D);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MIN_FILTER, c.GL_LINEAR_MIPMAP_LINEAR);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MAG_FILTER, c.GL_LINEAR);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
+        c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
+        return t;
+    }
+
+    pub fn dropTexture(self: *Gpu, t: c.GLuint) void {
+        _ = self;
+        var tex = t;
+        if (tex != 0) c.glDeleteTextures(1, &tex);
+    }
+
+    /// The part `uv` (left, top, right, bottom in 0..1) of a photo's texture, drawn in `r`,
+    /// turned `angle` radians about its middle, corners rounded by `radius`.
+    pub fn photo(self: *Gpu, texture: c.GLuint, r: Rect, uv: [4]f32, radius: f32, alpha: f32, angle: f32) void {
+        c.glUseProgram(self.image_prog);
+        c.glUniform2f(self.image_screen, self.width, self.height);
+        c.glUniform4f(self.image_rect, r.x, r.y, r.w, r.h);
+        c.glUniform4f(self.image_uv, uv[0], uv[1], uv[2], uv[3]);
+        c.glUniform1f(self.image_radius, radius);
+        c.glUniform1f(self.image_alpha, alpha);
+        c.glUniform1f(self.image_angle, angle);
+        c.glActiveTexture(c.GL_TEXTURE0);
+        c.glBindTexture(c.GL_TEXTURE_2D, texture);
+        c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
+    }
+
+    /// One letter: the part `uv` of `texture`, drawn in `r`.
+    pub fn glyph(self: *Gpu, texture: c.GLuint, r: Rect, uv: [4]f32, color: Color) void {
+        c.glUseProgram(self.glyph_prog);
+        c.glUniform2f(self.glyph_screen, self.width, self.height);
+        c.glUniform4f(self.glyph_rect, r.x, r.y, r.w, r.h);
+        c.glUniform4f(self.glyph_uv, uv[0], uv[1], uv[2], uv[3]);
+        c.glUniform4f(self.glyph_color, color[0], color[1], color[2], color[3]);
+        c.glActiveTexture(c.GL_TEXTURE0);
+        c.glBindTexture(c.GL_TEXTURE_2D, texture);
+        c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
+    }
+
+    /// A rounded box (a circle when `radius` is half its size): filled, or a ring `stroke` wide.
+    pub fn shape(self: *Gpu, r: Rect, radius: f32, stroke: f32, color: Color) void {
+        self.shapeTurned(r, radius, stroke, color, 0);
+    }
+
+    /// `shape`, turned `angle` radians clockwise about its middle.
+    pub fn shapeTurned(self: *Gpu, r: Rect, radius: f32, stroke: f32, color: Color, angle: f32) void {
+        c.glUseProgram(self.shape_prog);
+        c.glUniform1f(self.shape_angle, angle);
+        c.glUniform2f(self.shape_screen, self.width, self.height);
+        c.glUniform4f(self.shape_rect, r.x, r.y, r.w, r.h);
+        c.glUniform1f(self.shape_radius, radius);
+        c.glUniform1f(self.shape_stroke, stroke);
+        c.glUniform4f(self.shape_color, color[0], color[1], color[2], color[3]);
+        c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
+    }
+
+    pub fn circle(self: *Gpu, cx: f32, cy: f32, radius: f32, stroke: f32, color: Color) void {
+        self.shape(.{ .x = cx - radius, .y = cy - radius, .w = radius * 2, .h = radius * 2 }, radius, stroke, color);
+    }
+
+    /// A line `len` long and `width` wide with round ends, centred on (cx, cy), at `angle`
+    /// radians clockwise from level.
+    pub fn line(self: *Gpu, cx: f32, cy: f32, len: f32, width: f32, angle: f32, color: Color) void {
+        self.shapeTurned(.{ .x = cx - len / 2, .y = cy - width / 2, .w = len, .h = width }, width / 2, 0, color, angle);
+    }
+};
+
+const vertex_shader =
+    \\#version 300 es
+    \\layout(location = 0) in vec2 corner;
+    \\uniform vec2 screen;
+    \\uniform vec4 rect;
+    \\uniform float angle;
+    \\out vec2 at;
+    \\out vec2 px;
+    \\void main() {
+    \\    at = corner;
+    \\    px = corner * rect.zw;
+    \\    vec2 half_size = rect.zw * 0.5;
+    \\    vec2 local = px - half_size;
+    \\    float s = sin(angle);
+    \\    float k = cos(angle);
+    \\    vec2 p = rect.xy + half_size + vec2(local.x * k - local.y * s, local.x * s + local.y * k);
+    \\    gl_Position = vec4(p.x / screen.x * 2.0 - 1.0, 1.0 - p.y / screen.y * 2.0, 0.0, 1.0);
+    \\}
+;
+
+// `at` runs 0..1 across and down the rect on screen; the sensor's picture is turned from that.
+const preview_fragment =
+    \\#version 300 es
+    \\#extension GL_OES_EGL_image_external_essl3 : require
+    \\precision highp float;
+    \\uniform samplerExternalOES frame;
+    \\uniform int turn;
+    \\uniform vec4 rect;
+    \\uniform vec4 crop;
+    \\uniform int peaking;
+    \\uniform vec2 texel;
+    \\uniform float radius;
+    \\uniform int mirror;
+    \\in vec2 at;
+    \\in vec2 px;
+    \\out vec4 color;
+    \\float lum(vec2 uv) { return dot(texture(frame, uv).rgb, vec3(0.299, 0.587, 0.114)); }
+    \\void main() {
+    \\    vec2 a = crop.xy + (at - 0.5) * crop.zw;
+    \\    if (mirror == 1) a.x = 1.0 - a.x;
+    \\    vec2 uv = a;
+    \\    if (turn == 1) uv = vec2(a.y, 1.0 - a.x);
+    \\    else if (turn == 2) uv = vec2(1.0 - a.x, 1.0 - a.y);
+    \\    else if (turn == 3) uv = vec2(1.0 - a.y, a.x);
+    \\    vec3 rgb = texture(frame, uv).rgb;
+    \\    if (peaking == 1) {
+    \\        // Sobel: how steeply brightness changes here; in focus, edges are steep.
+    \\        float tl = lum(uv + texel * vec2(-1.0, -1.0));
+    \\        float t = lum(uv + texel * vec2(0.0, -1.0));
+    \\        float tr = lum(uv + texel * vec2(1.0, -1.0));
+    \\        float l = lum(uv + texel * vec2(-1.0, 0.0));
+    \\        float r = lum(uv + texel * vec2(1.0, 0.0));
+    \\        float bl = lum(uv + texel * vec2(-1.0, 1.0));
+    \\        float b = lum(uv + texel * vec2(0.0, 1.0));
+    \\        float br = lum(uv + texel * vec2(1.0, 1.0));
+    \\        float gx = tr + 2.0 * r + br - tl - 2.0 * l - bl;
+    \\        float gy = bl + 2.0 * b + br - tl - 2.0 * t - tr;
+    \\        float edge = smoothstep(0.3, 0.55, sqrt(gx * gx + gy * gy));
+    \\        rgb = mix(rgb, vec3(0.2, 1.0, 0.3), edge);
+    \\    }
+    \\    float alpha = 1.0;
+    \\    if (radius > 0.0) {
+    \\        vec2 half_size = rect.zw * 0.5;
+    \\        vec2 q = abs(px - half_size) - half_size + radius;
+    \\        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
+    \\        alpha = clamp(0.5 - d, 0.0, 1.0);
+    \\    }
+    \\    color = vec4(rgb * alpha, alpha);
+    \\}
+;
+
+const glyph_fragment =
+    \\#version 300 es
+    \\precision highp float;
+    \\uniform sampler2D atlas;
+    \\uniform vec4 uv;
+    \\uniform vec4 color;
+    \\in vec2 at;
+    \\in vec2 px;
+    \\out vec4 outColor;
+    \\void main() {
+    \\    float a = texture(atlas, mix(uv.xy, uv.zw, at)).r * color.a;
+    \\    outColor = vec4(color.rgb * a, a);
+    \\}
+;
+
+const image_fragment =
+    \\#version 300 es
+    \\precision highp float;
+    \\uniform sampler2D img;
+    \\uniform vec4 rect;
+    \\uniform vec4 uv;
+    \\uniform float radius;
+    \\uniform float alpha;
+    \\in vec2 at;
+    \\in vec2 px;
+    \\out vec4 outColor;
+    \\void main() {
+    \\    float a = alpha;
+    \\    if (radius > 0.0) {
+    \\        vec2 half_size = rect.zw * 0.5;
+    \\        vec2 q = abs(px - half_size) - half_size + radius;
+    \\        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
+    \\        a *= clamp(0.5 - d, 0.0, 1.0);
+    \\    }
+    \\    outColor = texture(img, mix(uv.xy, uv.zw, at)) * a;
+    \\}
+;
+
+const shape_fragment =
+    \\#version 300 es
+    \\precision highp float;
+    \\uniform vec4 rect;
+    \\uniform float radius;
+    \\uniform float stroke;
+    \\uniform vec4 color;
+    \\in vec2 at;
+    \\in vec2 px;
+    \\out vec4 outColor;
+    \\void main() {
+    \\    vec2 half_size = rect.zw * 0.5;
+    \\    vec2 q = abs(px - half_size) - half_size + radius;
+    \\    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
+    \\    float a = stroke > 0.0 ? clamp(0.5 - (abs(d + stroke * 0.5) - stroke * 0.5), 0.0, 1.0)
+    \\                         : clamp(0.5 - d, 0.0, 1.0);
+    \\    outColor = vec4(color.rgb * color.a, color.a) * a;
+    \\}
+;
+
+fn program(vertex: [*:0]const u8, fragment: [*:0]const u8) !c.GLuint {
+    const vs = try shader(c.GL_VERTEX_SHADER, vertex);
+    const fs = try shader(c.GL_FRAGMENT_SHADER, fragment);
+    const p = c.glCreateProgram();
+    c.glAttachShader(p, vs);
+    c.glAttachShader(p, fs);
+    c.glLinkProgram(p);
+    c.glDeleteShader(vs);
+    c.glDeleteShader(fs);
+    var ok: c.GLint = 0;
+    c.glGetProgramiv(p, c.GL_LINK_STATUS, &ok);
+    if (ok == 0) {
+        var buf: [1024]u8 = undefined;
+        var len: c.GLsizei = 0;
+        c.glGetProgramInfoLog(p, buf.len, &len, &buf);
+        log.err("gpu: link: {s}", .{buf[0..@intCast(len)]});
+        return error.Shader;
+    }
+    return p;
+}
+
+fn shader(kind: c.GLenum, source: [*:0]const u8) !c.GLuint {
+    const s = c.glCreateShader(kind);
+    const sources = [1][*c]const u8{source};
+    c.glShaderSource(s, 1, &sources, null);
+    c.glCompileShader(s);
+    var ok: c.GLint = 0;
+    c.glGetShaderiv(s, c.GL_COMPILE_STATUS, &ok);
+    if (ok == 0) {
+        var buf: [1024]u8 = undefined;
+        var len: c.GLsizei = 0;
+        c.glGetShaderInfoLog(s, buf.len, &len, &buf);
+        log.err("gpu: compile: {s}", .{buf[0..@intCast(len)]});
+        return error.Shader;
+    }
+    return s;
+}
