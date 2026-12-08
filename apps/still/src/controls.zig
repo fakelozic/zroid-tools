@@ -3,6 +3,7 @@
 //! slides under a fixed mark); its "A" sets it back to automatic.
 
 const std = @import("std");
+const camera = @import("camera.zig");
 const gpu_mod = @import("gpu.zig");
 const Gpu = gpu_mod.Gpu;
 const Rect = gpu_mod.Rect;
@@ -27,17 +28,70 @@ pub const shutters = [_]f64{
     10,           13,           15,           20,           25,           30,
 };
 
-/// White balance presets, warmest light first: the camera's own modes.
+/// White balance stops in Kelvin (2200K–8000K in 200K steps), with fallback Camera2 AWB preset.
 pub const Balance = struct { mode: u8, kelvin: u16, name: []const u8 };
 pub const balances = [_]Balance{
+    .{ .mode = 2, .kelvin = 2200, .name = "Candle" },
+    .{ .mode = 2, .kelvin = 2400, .name = "Warm bulb" },
+    .{ .mode = 2, .kelvin = 2600, .name = "Tungsten" },
     .{ .mode = 2, .kelvin = 2800, .name = "Tungsten" },
-    .{ .mode = 4, .kelvin = 3000, .name = "Warm fluorescent" },
-    .{ .mode = 3, .kelvin = 4000, .name = "Fluorescent" },
+    .{ .mode = 4, .kelvin = 3000, .name = "Warm LED" },
+    .{ .mode = 4, .kelvin = 3200, .name = "Halogen" },
+    .{ .mode = 4, .kelvin = 3400, .name = "Warm white" },
+    .{ .mode = 4, .kelvin = 3600, .name = "Warm white" },
+    .{ .mode = 3, .kelvin = 3800, .name = "Fluorescent" },
+    .{ .mode = 3, .kelvin = 4000, .name = "Neutral" },
+    .{ .mode = 3, .kelvin = 4200, .name = "Neutral" },
+    .{ .mode = 3, .kelvin = 4400, .name = "Cool white" },
+    .{ .mode = 3, .kelvin = 4600, .name = "Cool white" },
+    .{ .mode = 5, .kelvin = 4800, .name = "Daylight" },
+    .{ .mode = 5, .kelvin = 5000, .name = "Daylight" },
+    .{ .mode = 5, .kelvin = 5200, .name = "Daylight" },
+    .{ .mode = 5, .kelvin = 5400, .name = "Daylight" },
+    .{ .mode = 5, .kelvin = 5600, .name = "Daylight" },
+    .{ .mode = 5, .kelvin = 5800, .name = "Daylight" },
+    .{ .mode = 6, .kelvin = 6000, .name = "Cloudy" },
+    .{ .mode = 6, .kelvin = 6200, .name = "Cloudy" },
+    .{ .mode = 6, .kelvin = 6400, .name = "Cloudy" },
+    .{ .mode = 6, .kelvin = 6600, .name = "Cloudy" },
+    .{ .mode = 6, .kelvin = 6800, .name = "Overcast" },
+    .{ .mode = 8, .kelvin = 7000, .name = "Shade" },
+    .{ .mode = 8, .kelvin = 7200, .name = "Shade" },
+    .{ .mode = 8, .kelvin = 7400, .name = "Shade" },
+    .{ .mode = 8, .kelvin = 7600, .name = "Shade" },
+    .{ .mode = 8, .kelvin = 7800, .name = "Deep shade" },
+    .{ .mode = 8, .kelvin = 8000, .name = "Deep shade" },
+};
+/// Fallback Camera2 AWB presets used when a camera doesn't support calibrated Kelvin control.
+pub const presets = [_]Balance{
+    .{ .mode = 2, .kelvin = 2800, .name = "Tungsten" },
+    .{ .mode = 4, .kelvin = 3400, .name = "Warm" },
+    .{ .mode = 3, .kelvin = 4000, .name = "Fluor" },
     .{ .mode = 5, .kelvin = 5500, .name = "Daylight" },
     .{ .mode = 6, .kelvin = 6500, .name = "Cloudy" },
     .{ .mode = 8, .kelvin = 7500, .name = "Shade" },
 };
 pub const awb_auto: u8 = 1;
+
+pub fn wbList() []const Balance {
+    return if (camera.true_color) &balances else &presets;
+}
+
+pub fn wbEntry(i: usize) Balance {
+    const list = wbList();
+    return list[@min(i, list.len - 1)];
+}
+
+pub fn nearestWb(kelvin: u16) usize {
+    const list = wbList();
+    var best: usize = 0;
+    for (list, 0..) |b, i| {
+        const d_i = @abs(@as(i32, b.kelvin) - @as(i32, kelvin));
+        const d_b = @abs(@as(i32, list[best].kelvin) - @as(i32, kelvin));
+        if (d_i < d_b) best = i;
+    }
+    return best;
+}
 
 /// Exposure compensation, −4 to +4 in third stops.
 pub const ev_stops = 25;
@@ -45,20 +99,40 @@ pub fn evAt(i: usize) f32 {
     return (@as(f32, @floatFromInt(i)) - 12) / 3;
 }
 
-pub fn stops(control: Control) usize {
-    return switch (control) {
-        .iso => isos.len,
-        .shutter => shutters.len,
-        .wb => balances.len,
-        .ev => ev_stops,
-        .focus => 0,
-    };
+/// Inclusive `[min, max]` stop indices supported by the currently open camera.
+pub fn bounds(control: Control) [2]usize {
+    switch (control) {
+        .iso => {
+            var lo: usize = 0;
+            while (lo + 1 < isos.len and isos[lo] < camera.iso_range[0]) : (lo += 1) {}
+            var hi: usize = isos.len - 1;
+            while (hi > lo and isos[hi] > camera.iso_range[1]) : (hi -= 1) {}
+            return .{ lo, hi };
+        },
+        .shutter => {
+            var lo: usize = 0;
+            while (lo + 1 < shutters.len and shutterNs(lo) < camera.exposure_range[0]) : (lo += 1) {}
+            var hi: usize = shutters.len - 1;
+            while (hi > lo and shutterNs(hi) > camera.exposure_range[1]) : (hi -= 1) {}
+            return .{ lo, hi };
+        },
+        .ev => {
+            var lo: usize = 0;
+            while (lo + 1 < ev_stops and evAt(lo) < camera.ev_range[0] - 0.05) : (lo += 1) {}
+            var hi: usize = ev_stops - 1;
+            while (hi > lo and evAt(hi) > camera.ev_range[1] + 0.05) : (hi -= 1) {}
+            return .{ lo, hi };
+        },
+        .wb => return .{ 0, wbList().len - 1 },
+        .focus => return .{ 0, 0 },
+    }
 }
 
 pub fn nearestIso(iso: i32) usize {
     var best: usize = 0;
     for (isos, 0..) |v, i| if (@abs(@log(@as(f32, @floatFromInt(v))) - @log(@as(f32, @floatFromInt(@max(iso, 1))))) <
-        @abs(@log(@as(f32, @floatFromInt(isos[best]))) - @log(@as(f32, @floatFromInt(@max(iso, 1)))))) {
+        @abs(@log(@as(f32, @floatFromInt(isos[best]))) - @log(@as(f32, @floatFromInt(@max(iso, 1))))))
+    {
         best = i;
     };
     return best;
@@ -103,10 +177,14 @@ pub fn stopLabel(buf: []u8, control: Control, i: usize, long: bool) []const u8 {
     return switch (control) {
         .iso => std.fmt.bufPrint(buf, "{s}{d}", .{ if (long) "ISO " else "", isos[i] }) catch "",
         .shutter => shutterLabel(buf, shutters[i]),
-        .wb => if (long)
-            std.fmt.bufPrint(buf, "{d}K · {s}", .{ balances[i].kelvin, balances[i].name }) catch ""
-        else
-            std.fmt.bufPrint(buf, "{d}K", .{balances[i].kelvin}) catch "",
+        .wb => blk: {
+            const b = wbEntry(i);
+            if (!camera.true_color) break :blk b.name;
+            break :blk if (long)
+                std.fmt.bufPrint(buf, "{d}K · {s}", .{ b.kelvin, b.name }) catch ""
+            else
+                std.fmt.bufPrint(buf, "{d}K", .{b.kelvin}) catch "";
+        },
         .ev => blk: {
             const s = evLabel(buf, evAt(i));
             if (!long) break :blk s;
@@ -118,10 +196,10 @@ pub fn stopLabel(buf: []u8, control: Control, i: usize, long: bool) []const u8 {
     };
 }
 
-/// Which stops get a label on the ruler: whole stops for the third-stop scales.
+/// Which stops get a label on the ruler: whole stops for the third-stop scales, every 600K for WB.
 fn labelled(control: Control, i: usize) bool {
     return switch (control) {
-        .wb => true,
+        .wb => !camera.true_color or i % 3 == 0,
         .shutter => i % 3 == 0,
         else => i % 3 == 0,
     };
@@ -141,8 +219,8 @@ pub fn stopDial(g: *Gpu, font: *const Font, strip: Rect, control: Control, pos: 
     const step = step_dp * dp;
     const base = strip.y + strip.h - 14 * dp;
     const left = strip.x + 56 * dp;
-    const n = stops(control);
-    for (0..n) |i| {
+    const range = bounds(control);
+    for (range[0]..range[1] + 1) |i| {
         const x = cx + (@as(f32, @floatFromInt(i)) - pos) * step;
         if (x < left or x > strip.x + strip.w - 6 * dp) continue;
         const major = labelled(control, i);
@@ -156,7 +234,7 @@ pub fn stopDial(g: *Gpu, font: *const Font, strip: Rect, control: Control, pos: 
     g.shape(.{ .x = cx - 1 * dp, .y = base - 22 * dp, .w = 2 * dp, .h = 26 * dp }, 1 * dp, 0, yellow);
     if (!auto) {
         var buf: [40]u8 = undefined;
-        const at: usize = @intFromFloat(std.math.clamp(@round(pos), 0, @as(f32, @floatFromInt(n - 1))));
+        const at: usize = @intFromFloat(std.math.clamp(@round(pos), @as(f32, @floatFromInt(range[0])), @as(f32, @floatFromInt(range[1]))));
         font.center(g, stopLabel(&buf, control, at, true), cx, strip.y - 10 * dp, 15 * dp, yellow);
     }
     drawAuto(g, font, strip, auto, dp);

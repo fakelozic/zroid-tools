@@ -88,11 +88,11 @@ const Layout = struct {
     fn chipAt(l: Layout, x: f32, y: f32) ?Control {
         if (@abs(y - l.bar_y) > 26 * l.dp or x < 0 or x >= l.preview.w) return null;
         const slot: usize = @intFromFloat(x / (l.preview.w / 5));
-        return @enumFromInt(@min(slot, 4));
+        return @fromBackingInt(@intCast(@min(slot, 4)));
     }
 
     fn chipX(l: Layout, control: Control) f32 {
-        return l.preview.w / 5 * (@as(f32, @floatFromInt(@intFromEnum(control))) + 0.5);
+        return l.preview.w / 5 * (@as(f32, @floatFromInt(@backingInt(control))) + 0.5);
     }
 
     /// Where (x, y) is in the picture, 0..1 across and down; null if outside it.
@@ -169,6 +169,8 @@ const App = struct {
     turn: i32 = 0,
     /// Gravity, smoothed (m/s²: x right, y up the screen, z out of it).
     gravity: [3]f32 = .{ 0, 9.8, 0 },
+    /// Last drawn level state, to avoid redundant redraws when the phone is still.
+    last_level: ?overlay.Level = null,
     settings: Settings = .{},
     font: Font = .{},
     env: ?jni.Env = null,
@@ -194,6 +196,15 @@ const App = struct {
     auto_iso: i32 = 100,
     auto_ns: i64 = 10_000_000,
     meter_ev: f32 = 0,
+    /// Automatic spot-exposure offset (EV) when the user taps a bright/dark subject in Auto AE.
+    tap_ev: f32 = 0,
+    /// Closed-loop auto white balance [R, B] gains (G = 1) when factory true-color CCM is active.
+    auto_wb: [2]f32 = .{ 1.8, 2.2 },
+    /// Last settled auto WB per camera (0 back, 1 front), preserved across resumes and RAW toggles.
+    saved_wb: [2]?[2]f32 = .{ null, null },
+    wb_frames: u32 = 0,
+    /// Frames to skip metering after a control update so the camera pipeline settles first.
+    meter_wait: u8 = 0,
     frames_seen: u32 = 0,
     gallery: Gallery = .{},
     /// The gallery is easing or flinging something.
@@ -301,7 +312,17 @@ const App = struct {
                 const g = e.unnamed_0.unnamed_0.data;
                 for (0..3) |i| self.gravity[i] += (g[i] - self.gravity[i]) * 0.25;
                 if (turnOf(g[0], g[1], g[2], self.turn)) |t| self.turn = t;
-                if (self.settings.level) self.dirty = true;
+                if (self.settings.level and self.gallery.view == .closed) {
+                    const lv = overlay.levelOf(self.gravity, self.turn);
+                    const changed = if (lv) |now| if (self.last_level) |was|
+                        now.level != was.level or @abs(now.horizon - was.horizon) > 0.005 or now.target != was.target
+                    else
+                        true else self.last_level != null;
+                    if (changed) {
+                        self.last_level = lv;
+                        self.dirty = true;
+                    }
+                }
             }
         }
     }
@@ -312,16 +333,30 @@ const App = struct {
         // Focus starts automatic each time; exposure and white balance stay as they were set.
         self.manual = false;
         self.ring = null;
+        self.tap_ev = 0;
         if (self.open == .focus) self.open = null;
-        self.camera.open() catch |e| {
+        // A white balance set by hand is an index into the list of the camera it was set on
+        // (Kelvin stops, or the few presets of a camera without factory colour calibration).
+        const kelvin: ?u16 = if (self.balance) |b| controls.wbEntry(b).kelvin else null;
+        const opened = self.camera.open();
+        // The open camera's list from now on (set while opening, even if that then failed).
+        if (kelvin) |k| self.balance = controls.nearestWb(k);
+        opened catch |e| {
             log.err("app: camera didn't open: {t}", .{e});
             return;
         };
         // Settings made on the other camera may be past this one's limits.
         if (self.iso) |v| self.iso = std.math.clamp(v, camera_mod.iso_range[0], camera_mod.iso_range[1]);
         if (self.shutter_ns) |v| self.shutter_ns = std.math.clamp(v, camera_mod.exposure_range[0], camera_mod.exposure_range[1]);
+        self.ev = std.math.clamp(self.ev, camera_mod.ev_range[0], camera_mod.ev_range[1]);
         self.auto_iso = std.math.clamp(self.auto_iso, camera_mod.iso_range[0], camera_mod.iso_range[1]);
         self.auto_ns = std.math.clamp(self.auto_ns, camera_mod.exposure_range[0], camera_mod.exposure_range[1]);
+        if (self.camera.hasTrueColor()) {
+            const slot: usize = if (self.camera.front) 1 else 0;
+            self.auto_wb = self.saved_wb[slot] orelse self.camera.gainsForKelvin(4200);
+            self.wb_frames = 0;
+        }
+        self.settle();
         self.send(.none);
         if (self.gallery.view != .closed) self.camera.pause();
         self.since("camera open");
@@ -349,33 +384,114 @@ const App = struct {
         self.gpu.setFrame(image);
         self.dirty = true;
         self.frames_seen +%= 1;
-        if ((self.iso != null or self.shutter_ns != null) and self.frames_seen % 4 == 0) self.meter();
-    }
-
-    /// The app's own metering, for ISO or shutter priority (the camera has none): measures the
-    /// live picture and moves the automatic half a little towards a mid-grey average. With
-    /// both set by hand, just reads how far off that the picture is.
-    fn meter(self: *App) void {
-        const bright = self.gpu.measure(self.camera.orientation) orelse return;
-        const gamma = 2.2;
-        const target = std.math.pow(f32, 0.46, gamma) * std.math.pow(f32, 2, self.ev);
-        const now = @max(std.math.pow(f32, bright, gamma), 1e-4);
-        const off = std.math.log2(target / now);
-        if (self.iso != null and self.shutter_ns != null) {
-            self.meter_ev = -off;
+        if (self.meter_wait > 0) {
+            self.meter_wait -= 1;
             return;
         }
-        if (@abs(off) < 0.12) return;
-        const k = std.math.pow(f32, 2, std.math.clamp(off, -2, 2) * 0.6);
-        if (self.iso != null) {
-            // Handheld, automatic shutter stays at 1/4 s or faster.
-            const ns = @as(f32, @floatFromInt(self.auto_ns)) * k;
-            self.auto_ns = @intFromFloat(std.math.clamp(ns, @as(f32, @floatFromInt(camera_mod.exposure_range[0])), @min(@as(f32, @floatFromInt(camera_mod.exposure_range[1])), 250e6)));
-        } else {
-            const iso = @as(f32, @floatFromInt(self.auto_iso)) * k;
-            self.auto_iso = @intFromFloat(std.math.clamp(iso, @as(f32, @floatFromInt(camera_mod.iso_range[0])), @as(f32, @floatFromInt(camera_mod.iso_range[1]))));
+        const need_ae = self.iso != null or self.shutter_ns != null;
+        const locked = if (self.ring) |r| r.locked else false;
+        // Spot exposure steers the camera's own AE: wait for it to land before judging again.
+        const need_spot = self.ring != null and !locked and !need_ae and !self.camera.status.aeSettling();
+        const need_wb = self.camera.hasTrueColor() and self.balance == null and !locked;
+        const period: u32 = if ((need_wb and self.wb_frames < 8) or need_spot) 2 else 4;
+        if ((need_ae or need_spot or need_wb) and self.frames_seen % period == 0) self.meter(need_ae, need_spot, need_wb);
+    }
+
+    /// Runs exposure metering (manual priority or tapped spot-exposure) and closed-loop auto
+    /// white balance (when factory ForwardMatrix true-color CCM is active and WB is automatic).
+    fn meter(self: *App, need_ae: bool, need_spot: bool, need_wb: bool) void {
+        const spot: ?[2]f32 = if (self.ring) |r| r.p else null;
+        const wb_shift: [2]f32 = if (self.camera.hasTrueColor() and self.balance == null)
+            .{ self.auto_wb[0] / @max(self.camera.wb_d65[0], 0.1), self.auto_wb[1] / @max(self.camera.wb_d65[1], 0.1) }
+        else
+            .{ 1.0, 1.0 };
+        const m = self.gpu.measure(self.camera.orientation, self.camera.front, spot, wb_shift) orelse return;
+        var changed = false;
+
+        if (need_ae) {
+            const gamma = 2.2;
+            const target = std.math.pow(f32, 0.46, gamma) * std.math.pow(f32, 2, self.ev - 0.33);
+            const now = @max(std.math.pow(f32, m.luma, gamma), 1e-4);
+            const off = std.math.log2(target / now);
+            if (self.iso != null and self.shutter_ns != null) {
+                self.meter_ev = -off;
+            } else if (@abs(off) >= 0.12) {
+                const k = std.math.pow(f32, 2, std.math.clamp(off, -2, 2) * 0.6);
+                if (self.iso != null) {
+                    // Handheld, automatic shutter stays at 1/4 s or faster.
+                    const ns = @as(f32, @floatFromInt(self.auto_ns)) * k;
+                    self.auto_ns = @intFromFloat(std.math.clamp(ns, @as(f32, @floatFromInt(camera_mod.exposure_range[0])), @min(@as(f32, @floatFromInt(camera_mod.exposure_range[1])), 250e6)));
+                } else {
+                    const iso = @as(f32, @floatFromInt(self.auto_iso)) * k;
+                    self.auto_iso = @intFromFloat(std.math.clamp(iso, @as(f32, @floatFromInt(camera_mod.iso_range[0])), @as(f32, @floatFromInt(camera_mod.iso_range[1]))));
+                }
+                changed = true;
+            }
+        } else if (need_spot) {
+            // Spot-meter inside the yellow tap ring: pulls down freely for bright screens/lights,
+            // but caps upward lift (and blocks it when highlights are already clipping) so tapping
+            // a dark object in a lit room never blows out bright lights or white surfaces.
+            const gamma = 2.2;
+            const target = std.math.pow(f32, 0.46, gamma) * std.math.pow(f32, 2, self.ev);
+            const now = @max(std.math.pow(f32, m.spot_luma, gamma), 1e-4);
+            const off = std.math.log2(target / now);
+            const max_up: f32 = if (m.highlight_pct > 0.02) 0.0 else 0.5;
+            if (@abs(off) >= 0.18) {
+                const hi = @min(max_up, camera_mod.ev_range[1] - self.ev);
+                const lo = camera_mod.ev_range[0] - self.ev;
+                const next_ev = std.math.clamp(self.tap_ev + std.math.clamp(off, -1.5, 1.0) * 0.25, lo, hi);
+                if (@abs(next_ev - self.tap_ev) >= 0.12) {
+                    self.tap_ev = next_ev;
+                    changed = true;
+                }
+            }
         }
-        self.send(.none);
+
+        if (need_wb and m.wb_weight > 0.05 and m.r > 1e-4 and m.g > 1e-4 and m.b > 1e-4) {
+            self.wb_frames +|= 1;
+            // Compute target WB in daylight-referenced space (immune to feedback runaway on
+            // coloured walls) with partial warm adaptation below D65 so yellow walls and warm
+            // indoor lamps stay natural while cool 6500K monitors stay neutral.
+            const d65 = self.camera.wb_d65;
+            const raw_r = d65[0] * (m.g / m.r);
+            const raw_b = d65[1] * (m.g / m.b);
+            const log_r = std.math.clamp(@log(raw_r / d65[0]), -1.2, 1.2);
+            const log_b = std.math.clamp(@log(raw_b / d65[1]), -1.2, 1.2);
+            const tint = (log_r + log_b) * 0.5;
+            const temp = (log_r - log_b) * 0.5; // < 0 means scene is warmer than D65
+            var adapt_temp: f32 = temp * 0.92;
+            var adapt_tint: f32 = tint * 0.92;
+            if (temp < 0) {
+                const cool_damp = std.math.clamp(1.0 - m.blue_cast * 3.0, 0.25, 1.0);
+                adapt_temp = temp * 0.56 * cool_damp;
+                adapt_tint = tint * 0.85;
+            }
+            const tgt = self.camera.clampWbGains(.{
+                d65[0] * @exp(adapt_tint + adapt_temp),
+                d65[1] * @exp(adapt_tint - adapt_temp),
+            });
+            const step: f32 = if (self.wb_frames <= 8) 0.28 else 0.20;
+            const next = .{
+                self.auto_wb[0] * std.math.pow(f32, tgt[0] / @max(self.auto_wb[0], 0.1), step),
+                self.auto_wb[1] * std.math.pow(f32, tgt[1] / @max(self.auto_wb[1], 0.1), step),
+            };
+            if (@abs(next[0] - self.auto_wb[0]) > 0.008 or @abs(next[1] - self.auto_wb[1]) > 0.008) {
+                self.auto_wb = next;
+                self.saved_wb[if (self.camera.front) 1 else 0] = next;
+                changed = true;
+            }
+        }
+
+        if (changed) {
+            self.settle();
+            self.send(.none);
+        }
+    }
+
+    /// Skips metering until frames made with the controls just sent come back: the HAL's
+    /// request-to-result latency plus two, so a loop never corrects for a change twice.
+    fn settle(self: *App) void {
+        self.meter_wait = self.camera.sync_latency + 2;
     }
 
     /// Everything the camera should do now, from what's set.
@@ -387,11 +503,15 @@ const App = struct {
             out.focus = .{ .point = r.p };
             out.lock = r.locked;
         }
+        // Subtle -1/3 EV headroom in Auto AE keeps bright lamps/LEDs from clipping to flat white.
         out.exposure = if (self.iso == null and self.shutter_ns == null)
-            .{ .auto = @intFromFloat(@round(self.ev * 6)) }
+            .{ .auto = camera_mod.evSteps(self.ev + self.tap_ev - 0.33) }
         else
             .{ .manual = .{ .iso = self.iso orelse self.auto_iso, .ns = self.shutter_ns orelse self.auto_ns } };
-        out.awb = if (self.balance) |b| controls.balances[b].mode else controls.awb_auto;
+        out.awb = if (self.balance) |b| controls.wbEntry(b).mode else controls.awb_auto;
+        if (self.camera.hasTrueColor()) {
+            out.wb_gains = if (self.balance) |b| self.camera.gainsForKelvin(controls.wbEntry(b).kelvin) else self.auto_wb;
+        }
         return out;
     }
 
@@ -412,13 +532,15 @@ const App = struct {
         if (control == .ev and self.iso != null and self.shutter_ns != null) return;
         self.open = control;
         const s = self.camera.status;
-        self.dial_pos = @floatFromInt(switch (control) {
+        const range = controls.bounds(control);
+        const raw_pos: usize = switch (control) {
             .iso => controls.nearestIso(self.iso orelse s.iso),
             .shutter => controls.nearestShutter(self.shutter_ns orelse s.exposure_ns),
-            .wb => self.balance orelse 3,
+            .wb => self.balance orelse if (self.camera.hasTrueColor()) controls.nearestWb(self.camera.kelvinOf(self.auto_wb)) else controls.nearestWb(5000),
             .ev => controls.nearestEv(self.ev),
             .focus => 0,
-        });
+        };
+        self.dial_pos = @floatFromInt(std.math.clamp(raw_pos, range[0], range[1]));
         if (control == .focus and !self.manual) self.setManual(true);
         self.dirty = true;
     }
@@ -439,6 +561,7 @@ const App = struct {
                 return;
             },
         }
+        self.settle();
         self.send(.none);
     }
 
@@ -467,6 +590,7 @@ const App = struct {
             .ev => self.ev = controls.evAt(i),
             .focus => {},
         }
+        self.settle();
         self.send(.none);
     }
 
@@ -576,9 +700,11 @@ const App = struct {
                     if (now - self.dial_sent > 25 * std.time.ns_per_ms) self.sendManual();
                     return;
                 }
-                const last: f32 = @floatFromInt(controls.stops(control) - 1);
+                const range = controls.bounds(control);
+                const first: f32 = @floatFromInt(range[0]);
+                const last: f32 = @floatFromInt(range[1]);
                 const before = @round(self.dial_pos);
-                self.dial_pos = std.math.clamp(self.dial_pos - dx / (controls.step_dp * self.layout.dp), 0, last);
+                self.dial_pos = std.math.clamp(self.dial_pos - dx / (controls.step_dp * self.layout.dp), first, last);
                 const after = @round(self.dial_pos);
                 if (after != before) {
                     self.setStop(control, @intFromFloat(after));
@@ -615,7 +741,9 @@ const App = struct {
         t.held = true;
         const p = self.layout.inPreview(t.x, t.y) orelse return;
         self.manual = false;
+        self.tap_ev = 0;
         self.ring = .{ .x = t.x, .y = t.y, .p = p, .at = log.now(), .locked = true };
+        self.settle();
         self.send(.start);
     }
 
@@ -631,11 +759,15 @@ const App = struct {
         }
         if (self.ring) |r| if (Layout.near(x, y, r.x, r.y, 40 * self.layout.dp)) {
             self.ring = null;
+            self.tap_ev = 0;
+            self.settle();
             self.send(.cancel);
             return;
         };
         self.manual = false;
+        self.tap_ev = 0;
         self.ring = .{ .x = x, .y = y, .p = p, .at = log.now(), .locked = false };
+        self.settle();
         self.send(.start);
     }
 
@@ -643,6 +775,7 @@ const App = struct {
     fn setManual(self: *App, on: bool) void {
         self.manual = on;
         self.ring = null;
+        self.tap_ev = 0;
         if (on) {
             self.dial_p = focus.position(self.camera.status.focus());
             self.sendManual();
@@ -820,13 +953,16 @@ const App = struct {
             .{ .caption = "ISO", .value = std.fmt.bufPrint(&buf[0], "{d}", .{iso_now}) catch "", .manual = self.iso != null, .open = self.open == .iso },
             .{ .caption = "SHUTTER", .value = controls.shutterLabel(&buf[1], @as(f64, @floatFromInt(@max(ns_now, 1))) / 1e9), .manual = self.shutter_ns != null, .open = self.open == .shutter },
             .{ .caption = "FOCUS", .value = if (!self.camera.has_af) "FIXED" else if (self.manual) "MF" else "AF", .manual = self.manual, .open = self.open == .focus, .dim = !self.camera.has_af },
-            .{ .caption = "WB", .value = if (self.balance) |b| std.fmt.bufPrint(&buf[3], "{d}K", .{controls.balances[b].kelvin}) catch "" else "AUTO", .manual = self.balance != null, .open = self.open == .wb },
+            .{ .caption = "WB", .value = if (self.balance) |b|
+                (if (self.camera.hasTrueColor()) std.fmt.bufPrint(&buf[3], "{d}K", .{controls.wbEntry(b).kelvin}) catch "" else controls.wbEntry(b).name)
+            else
+                "AUTO", .manual = self.balance != null, .open = self.open == .wb },
             if (both)
                 .{ .caption = "METER", .value = controls.evLabel(&buf[4], self.meter_ev), .manual = false, .open = false }
             else
                 .{ .caption = "EV", .value = controls.evLabel(&buf[4], self.ev), .manual = self.ev != 0, .open = self.open == .ev },
         };
-        for (chips, 0..) |chip, i| controls.chip(&self.gpu, &self.font, l.chipX(@enumFromInt(i)), l.bar_y, w, l.dp, chip);
+        for (chips, 0..) |chip, i| controls.chip(&self.gpu, &self.font, l.chipX(@fromBackingInt(@intCast(i))), l.bar_y, w, l.dp, chip);
     }
 
     /// A square of the picture around `loupe_at`, about four times bigger, near the top.

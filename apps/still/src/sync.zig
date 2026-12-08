@@ -71,6 +71,14 @@ pub fn Queue(comptime T: type, comptime capacity: usize) type {
             self.len -= 1;
             return item;
         }
+
+        pub fn popNewest(self: *Self) ?T {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            if (self.len == 0) return null;
+            self.len -= 1;
+            return self.items[(self.head + self.len) % capacity];
+        }
     };
 }
 

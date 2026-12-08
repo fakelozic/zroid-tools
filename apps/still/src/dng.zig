@@ -18,6 +18,8 @@ pub const Profile = struct {
     forward: [2][9][2]i32 = @splat(@splat(.{ 0, 1 })),
     calibration: [2][9][2]i32 = @splat(@splat(.{ 0, 1 })),
     has_forward: bool = false,
+    /// Sensor active area `[top, left, bottom, right]` in raw-buffer pixels (all zeros = full frame).
+    active_area: [4]u32 = .{ 0, 0, 0, 0 },
     aperture: f32 = 0,
     focal_mm: f32 = 0,
 };
@@ -135,6 +137,8 @@ fn orientation(degrees: i32) u16 {
 pub fn header(gpa: std.mem.Allocator, image: Image, profile: Profile, shot: Shot) ![]u8 {
     var b: Builder = .{ .arena = .init(gpa) };
     defer b.arena.deinit();
+    var exif: Builder = .{ .arena = .init(gpa) };
+    defer exif.arena.deinit();
 
     try b.long(254, &.{0}); // NewSubFileType: the main image
     try b.long(256, &.{image.w});
@@ -154,11 +158,7 @@ pub fn header(gpa: std.mem.Allocator, image: Image, profile: Profile, shot: Shot
     try b.ascii(306, image.date);
     try b.short(33421, &.{ 2, 2 }); // CFARepeatPatternDim
     try b.byte(33422, &profile.cfa); // CFAPattern
-    if (shot.exposure_ns > 0) try b.rational(33434, &.{exposureRatio(shot.exposure_ns)});
-    if (profile.aperture > 0) try b.rational(33437, &.{ratio(profile.aperture, 100)});
-    if (shot.iso > 0) try b.short(34855, &.{@intCast(std.math.clamp(shot.iso, 0, 65535))});
-    try b.ascii(36867, image.date); // DateTimeOriginal
-    if (profile.focal_mm > 0) try b.rational(37386, &.{ratio(profile.focal_mm, 100)});
+    try b.long(34665, &.{0}); // ExifIFD offset: set below
     try b.byte(50706, &.{ 1, 4, 0, 0 }); // DNGVersion
     try b.byte(50707, &.{ 1, 3, 0, 0 }); // DNGBackwardVersion
     var model_buf: [128]u8 = undefined;
@@ -174,7 +174,15 @@ pub fn header(gpa: std.mem.Allocator, image: Image, profile: Profile, shot: Shot
         try b.long(50714, &profile.black);
     }
     try b.long(50717, &.{shot.white orelse profile.white});
+    const valid_area = profile.active_area[2] > profile.active_area[0] and
+        profile.active_area[3] > profile.active_area[1] and
+        profile.active_area[2] <= image.h and profile.active_area[3] <= image.w;
+    const active_area: [4]u32 = if (valid_area) profile.active_area else .{ 0, 0, image.h, image.w };
+    const crop_w: u32 = active_area[3] - active_area[1];
+    const crop_h: u32 = active_area[2] - active_area[0];
     try b.rational(50718, &.{ .{ 1, 1 }, .{ 1, 1 } }); // DefaultScale
+    try b.long(50719, &.{ 0, 0 }); // DefaultCropOrigin (relative to ActiveArea)
+    try b.long(50720, &.{ crop_w, crop_h }); // DefaultCropSize
     try b.srational(50721, &profile.color[0]); // ColorMatrix1
     try b.srational(50722, &profile.color[1]); // ColorMatrix2
     try b.srational(50723, &profile.calibration[0]); // CameraCalibration1
@@ -184,7 +192,9 @@ pub fn header(gpa: std.mem.Allocator, image: Image, profile: Profile, shot: Shot
     try b.rational(50728, &neutral); // AsShotNeutral
     try b.short(50778, &.{profile.illuminant[0]}); // CalibrationIlluminant1
     try b.short(50779, &.{profile.illuminant[1]}); // CalibrationIlluminant2
-    if (shot.shading) |map| try b.add(51009, .undefined, 0, try gainMaps(b.arena.allocator(), map, shot.shading_size, profile.cfa, image.w, image.h)); // OpcodeList2
+    try b.long(50829, &active_area); // ActiveArea: top, left, bottom, right
+    // OpcodeList2 runs on the active area (as DngCreator writes it), so the maps cover that.
+    if (shot.shading) |map| try b.add(51009, .undefined, 0, try gainMaps(b.arena.allocator(), map, shot.shading_size, profile.cfa, crop_w, crop_h)); // OpcodeList2
     if (profile.has_forward) {
         try b.srational(50964, &profile.forward[0]); // ForwardMatrix1
         try b.srational(50965, &profile.forward[1]); // ForwardMatrix2
@@ -200,38 +210,64 @@ pub fn header(gpa: std.mem.Allocator, image: Image, profile: Profile, shot: Shot
         try b.double(51041, &pairs); // NoiseProfile
     }
 
+    // EXIF SubIFD: standard location so raw editors read ISO, shutter, aperture, and date.
+    if (shot.exposure_ns > 0) try exif.rational(33434, &.{exposureRatio(shot.exposure_ns)});
+    if (profile.aperture > 0) try exif.rational(33437, &.{ratio(profile.aperture, 100)});
+    if (shot.iso > 0) try exif.short(34855, &.{@intCast(std.math.clamp(shot.iso, 0, 65535))});
+    try exif.add(36864, .undefined, 4, "0232"); // ExifVersion 2.32
+    try exif.ascii(36867, image.date); // DateTimeOriginal
+    try exif.ascii(36868, image.date); // DateTimeDigitized
+    if (profile.focal_mm > 0) try exif.rational(37386, &.{ratio(profile.focal_mm, 100)});
+
     // Opcode lists' counts are their byte length.
     for (b.entries.items) |*e| if (e.type == .undefined) {
         e.count = @intCast(e.data.len);
     };
-    std.mem.sort(Entry, b.entries.items, {}, struct {
+    const sortEntries = struct {
         fn lt(_: void, x: Entry, y: Entry) bool {
             return x.tag < y.tag;
         }
-    }.lt);
+    }.lt;
+    std.mem.sort(Entry, b.entries.items, {}, sortEntries);
+    std.mem.sort(Entry, exif.entries.items, {}, sortEntries);
 
-    // Layout: header, the one IFD, the values too big for it, then the pixels.
+    // Layout: TIFF header, IFD0, IFD0 extra data, ExifIFD, ExifIFD extra data, then pixels.
     const n: u32 = @intCast(b.entries.items.len);
     const ifd_end: u32 = 8 + 2 + n * 12 + 4;
     var extra: u32 = 0;
     for (b.entries.items) |e| if (e.data.len > 4) {
         extra += @intCast(std.mem.alignForward(usize, e.data.len, 2));
     };
-    const pixels_at: u32 = @intCast(std.mem.alignForward(u32, ifd_end + extra, 16));
-    for (b.entries.items) |*e| if (e.tag == 273) {
-        e.data = try b.bytes(u32, &.{pixels_at});
+    const exif_at: u32 = @intCast(std.mem.alignForward(u32, ifd_end + extra, 2));
+    const exif_n: u32 = @intCast(exif.entries.items.len);
+    const exif_end: u32 = exif_at + 2 + exif_n * 12 + 4;
+    var exif_extra: u32 = 0;
+    for (exif.entries.items) |e| if (e.data.len > 4) {
+        exif_extra += @intCast(std.mem.alignForward(usize, e.data.len, 2));
     };
+    const pixels_at: u32 = @intCast(std.mem.alignForward(u32, exif_end + exif_extra, 16));
+    for (b.entries.items) |*e| {
+        if (e.tag == 273) e.data = try b.bytes(u32, &.{pixels_at});
+        if (e.tag == 34665) e.data = try b.bytes(u32, &.{exif_at});
+    }
 
     var out = try gpa.alloc(u8, pixels_at);
     @memset(out, 0);
     @memcpy(out[0..4], "II*\x00");
     std.mem.writeInt(u32, out[4..8], 8, .little);
-    std.mem.writeInt(u16, out[8..10], @intCast(n), .little);
-    var at: u32 = ifd_end;
-    for (b.entries.items, 0..) |e, i| {
-        const p = out[10 + i * 12 ..][0..12];
+    writeIfd(out, 8, ifd_end, b.entries.items);
+    writeIfd(out, exif_at, exif_end, exif.entries.items);
+    return out;
+}
+
+fn writeIfd(out: []u8, ifd_at: u32, data_start: u32, entries: []const Entry) void {
+    const n: u32 = @intCast(entries.len);
+    std.mem.writeInt(u16, out[ifd_at..][0..2], @intCast(n), .little);
+    var at = data_start;
+    for (entries, 0..) |e, i| {
+        const p = out[ifd_at + 2 + i * 12 ..][0..12];
         std.mem.writeInt(u16, p[0..2], e.tag, .little);
-        std.mem.writeInt(u16, p[2..4], @intFromEnum(e.type), .little);
+        std.mem.writeInt(u16, p[2..4], @backingInt(e.type), .little);
         std.mem.writeInt(u32, p[4..8], e.count, .little);
         if (e.data.len <= 4) {
             @memcpy(p[8..][0..e.data.len], e.data);
@@ -241,8 +277,7 @@ pub fn header(gpa: std.mem.Allocator, image: Image, profile: Profile, shot: Shot
             at += @intCast(std.mem.alignForward(usize, e.data.len, 2));
         }
     }
-    std.mem.writeInt(u32, out[10 + n * 12 ..][0..4], 0, .little); // no next IFD
-    return out;
+    std.mem.writeInt(u32, out[ifd_at + 2 + n * 12 ..][0..4], 0, .little);
 }
 
 fn exposureRatio(ns: i64) [2]u32 {
@@ -306,19 +341,73 @@ fn gainMaps(a: std.mem.Allocator, map: []const f32, size: [2]u32, cfa: [4]u8, w:
     return out.items;
 }
 
-test "a small DNG has a sorted, well-formed IFD" {
+test "a small DNG has a sorted, well-formed IFD and EXIF SubIFD" {
     const gpa = std.testing.allocator;
     const px: [16]u16 = @splat(0);
-    const head = try header(gpa, .{ .pixels = &px, .w = 4, .h = 4, .upright = 90, .date = "2026:12:06 10:00:00", .make = "Make", .model = "Model" }, .{}, .{});
+    const head = try header(gpa, .{ .pixels = &px, .w = 4, .h = 4, .upright = 90, .date = "2026:12:06 10:00:00", .make = "Make", .model = "Model" }, .{ .aperture = 1.88, .focal_mm = 5.56 }, .{ .exposure_ns = 10_000_000, .iso = 200 });
     defer gpa.free(head);
     try std.testing.expectEqualSlices(u8, "II*\x00", head[0..4]);
     const n = std.mem.readInt(u16, head[8..10], .little);
     var last: u16 = 0;
+    var exif_at: u32 = 0;
     for (0..n) |i| {
         const tag = std.mem.readInt(u16, head[10 + i * 12 ..][0..2], .little);
         try std.testing.expect(tag > last);
         last = tag;
         if (tag == 273) try std.testing.expectEqual(@as(u32, @intCast(head.len)), std.mem.readInt(u32, head[10 + i * 12 + 8 ..][0..4], .little));
         if (tag == 274) try std.testing.expectEqual(@as(u16, 6), std.mem.readInt(u16, head[10 + i * 12 + 8 ..][0..2], .little));
+        if (tag == 34665) exif_at = std.mem.readInt(u32, head[10 + i * 12 + 8 ..][0..4], .little);
+    }
+    try std.testing.expect(exif_at > 0 and exif_at < head.len);
+    const en = std.mem.readInt(u16, head[exif_at..][0..2], .little);
+    try std.testing.expect(en >= 6);
+    var elast: u16 = 0;
+    var found_date = false;
+    for (0..en) |i| {
+        const entry = head[exif_at + 2 + i * 12 ..][0..12];
+        const tag = std.mem.readInt(u16, entry[0..2], .little);
+        try std.testing.expect(tag > elast);
+        elast = tag;
+        if (tag == 36867) {
+            const count = std.mem.readInt(u32, entry[4..8], .little);
+            const off = std.mem.readInt(u32, entry[8..12], .little);
+            try std.testing.expectEqual(@as(u32, 20), count);
+            try std.testing.expectEqualSlices(u8, "2026:12:06 10:00:00\x00", head[off .. off + count]);
+            found_date = true;
+        }
+    }
+    try std.testing.expect(found_date);
+}
+
+/// The value bytes of IFD0's `tag` in a header from `header` (inline or pointed to).
+fn tagData(head: []const u8, tag: u16, len: usize) ?[]const u8 {
+    const n = std.mem.readInt(u16, head[8..10], .little);
+    for (0..n) |i| {
+        const e = head[10 + i * 12 ..][0..12];
+        if (std.mem.readInt(u16, e[0..2], .little) != tag) continue;
+        if (len <= 4) return e[8..][0..len];
+        return head[std.mem.readInt(u32, e[8..12], .little)..][0..len];
+    }
+    return null;
+}
+
+test "ActiveArea and DefaultCropSize follow the profile, and a bad area falls back to the frame" {
+    const gpa = std.testing.allocator;
+    const px: [48]u16 = @splat(0);
+    const image: Image = .{ .pixels = &px, .w = 8, .h = 6, .upright = 0, .date = "2026:12:06 10:00:00", .make = "Make", .model = "Model" };
+    const cases = [_]struct { area: [4]u32, want: [4]u32 }{
+        .{ .area = .{ 1, 2, 5, 8 }, .want = .{ 1, 2, 5, 8 } },
+        // Pre-correction offsets with a buffer that is only the pre-correction area: too big.
+        .{ .area = .{ 2, 2, 8, 10 }, .want = .{ 0, 0, 6, 8 } },
+        .{ .area = .{ 0, 0, 0, 0 }, .want = .{ 0, 0, 6, 8 } },
+    };
+    for (cases) |case| {
+        const head = try header(gpa, image, .{ .active_area = case.area }, .{});
+        defer gpa.free(head);
+        const area = tagData(head, 50829, 16).?;
+        for (0..4) |i| try std.testing.expectEqual(case.want[i], std.mem.readInt(u32, area[i * 4 ..][0..4], .little));
+        const crop = tagData(head, 50720, 8).?;
+        try std.testing.expectEqual(case.want[3] - case.want[1], std.mem.readInt(u32, crop[0..4], .little));
+        try std.testing.expectEqual(case.want[2] - case.want[0], std.mem.readInt(u32, crop[4..8], .little));
     }
 }

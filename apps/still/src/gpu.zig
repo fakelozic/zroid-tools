@@ -252,9 +252,25 @@ pub const Gpu = struct {
         c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
     }
 
-    /// How bright the live frame is: its mean (0..1, as displayed), the middle counting twice.
-    /// For the app's own exposure metering. Draws it small off screen and reads that back.
-    pub fn measure(self: *Gpu, degrees: i32) ?f32 {
+    pub const Measure = struct {
+        /// Center-weighted display luma (0..1), for exposure metering.
+        luma: f32,
+        /// Display luma (0..1) inside the tapped focus ring, if a point is active.
+        spot_luma: f32,
+        /// Fraction of pixels near clipping (max channel > 0.93), to protect highlights.
+        highlight_pct: f32,
+        /// Fraction of non-dark pixels pushed strongly blue (detects over-cooled screens/shadows).
+        blue_cast: f32,
+        /// Neutral-weighted daylight-referenced linear RGB means, for auto white balance.
+        r: f32,
+        g: f32,
+        b: f32,
+        wb_weight: f32,
+    };
+
+    /// Measures the live frame's brightness (center-weighted and optional tapped spot) and
+    /// daylight-referenced neutral-weighted linear RGB by drawing it small (64×48) off screen.
+    pub fn measure(self: *Gpu, degrees: i32, mirror: bool, spot: ?[2]f32, wb_shift: [2]f32) ?Measure {
         if (self.frame == null or self.surface == null) return null;
         const mw = 64;
         const mh = 48;
@@ -269,27 +285,90 @@ pub const Gpu = struct {
         c.glBindFramebuffer(c.GL_FRAMEBUFFER, self.meter_fbo);
         defer c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
         c.glViewport(0, 0, mw, mh);
-        // Upside down here doesn't matter: only the middle is weighted, and it's symmetric.
         const w = self.width;
         const h = self.height;
         self.width = mw;
         self.height = mh;
-        self.drawFrame(.{ .x = 0, .y = 0, .w = mw, .h = mh }, degrees, .{ 0, 0 }, .{});
+        self.drawFrame(.{ .x = 0, .y = 0, .w = mw, .h = mh }, degrees, .{ 0, 0 }, .{ .mirror = mirror });
         self.width = w;
         self.height = h;
         var px: [mw * mh * 4]u8 = undefined;
         c.glReadPixels(0, 0, mw, mh, c.GL_RGBA, c.GL_UNSIGNED_BYTE, &px);
         var sum: f32 = 0;
         var weights: f32 = 0;
+        var spot_sum: f32 = 0;
+        var spot_w: f32 = 0;
+        var highlights: f32 = 0;
+        var blue_px: f32 = 0;
+        const sx: f32 = if (spot) |p| p[0] * @as(f32, mw) else -100;
+        // OpenGL glReadPixels y=0 is bottom of the viewport, while screen spot[1]=0 is top.
+        const sy: f32 = if (spot) |p| (1.0 - p[1]) * @as(f32, mh) else -100;
+        const inv_sr: f32 = 1.0 / @max(wb_shift[0], 0.2);
+        const inv_sb: f32 = 1.0 / @max(wb_shift[1], 0.2);
+        var wb_r: f32 = 0;
+        var wb_g: f32 = 0;
+        var wb_b: f32 = 0;
+        var wb_w: f32 = 0;
         for (0..mh) |y| for (0..mw) |x| {
             const i = (y * mw + x) * 4;
-            const luma = 0.299 * @as(f32, @floatFromInt(px[i])) + 0.587 * @as(f32, @floatFromInt(px[i + 1])) + 0.114 * @as(f32, @floatFromInt(px[i + 2]));
+            const sr = @as(f32, @floatFromInt(px[i])) / 255.0;
+            const sg = @as(f32, @floatFromInt(px[i + 1])) / 255.0;
+            const sb = @as(f32, @floatFromInt(px[i + 2])) / 255.0;
+            const luma = 0.299 * sr + 0.587 * sg + 0.114 * sb;
+            if (@max(sr, @max(sg, sb)) > 0.93) highlights += 1;
             const middle = x >= mw / 4 and x < mw * 3 / 4 and y >= mh / 4 and y < mh * 3 / 4;
             const k: f32 = if (middle) 2 else 1;
             sum += luma * k;
             weights += k;
+
+            if (spot != null) {
+                // 64x48 holds the portrait 3:4 picture squeezed sideways: one picture-width is
+                // 64 px across but only 36 px (48 * 3/4) down, so the radii are 6 and 6 * 36/64
+                // to keep the spot round on screen (about the ring's size).
+                const dx = ((@as(f32, @floatFromInt(x)) + 0.5) - sx) / 6.0;
+                const dy = ((@as(f32, @floatFromInt(y)) + 0.5) - sy) / 3.375;
+                if (dx * dx + dy * dy <= 1.0) {
+                    spot_sum += luma;
+                    spot_w += 1;
+                }
+            }
+
+            // Linearize sRGB (~gamma 2.2) and undo current WB shift relative to D65 so
+            // neutrality weights cannot run away in a positive-feedback loop on coloured walls.
+            const lr = sr * sr;
+            const lg = sg * sg;
+            const lb = sb * sb;
+            const llum = 0.299 * lr + 0.587 * lg + 0.114 * lb;
+            if (llum > 0.01 and lb > lr * 1.8 and lb > lg * 1.35) blue_px += 1;
+            const dr = lr * inv_sr;
+            const dg = lg;
+            const db = lb * inv_sb;
+            const dlum = 0.299 * dr + 0.587 * dg + 0.114 * db;
+            const dmx = @max(dr, @max(dg, db));
+            const dmn = @min(dr, @min(dg, db));
+            const omx = @max(lr, @max(lg, lb));
+            if (dlum > 0.008 and omx < 0.90) {
+                const dsat = (dmx - dmn) / (dmx + 0.008);
+                // Strongly favour truly neutral D65 surfaces (including dark neutral monitors)
+                // over saturated coloured walls.
+                const wk = std.math.sqrt(dlum) / (dsat * dsat * dsat + 0.006);
+                wb_r += dr * wk;
+                wb_g += dg * wk;
+                wb_b += db * wk;
+                wb_w += wk;
+            }
         };
-        return sum / weights / 255;
+        const total: f32 = @floatFromInt(mw * mh);
+        return .{
+            .luma = sum / weights,
+            .spot_luma = if (spot_w > 0) spot_sum / spot_w else sum / weights,
+            .highlight_pct = highlights / total,
+            .blue_cast = blue_px / total,
+            .r = if (wb_w > 0) wb_r / wb_w else 0,
+            .g = if (wb_w > 0) wb_g / wb_w else 0,
+            .b = if (wb_w > 0) wb_b / wb_w else 0,
+            .wb_weight = wb_w,
+        };
     }
 
     /// A texture of coverage (one byte a pixel, rows `stride` apart), with mipmaps: for text.

@@ -10,14 +10,14 @@
 - hidden status bar
 - manual focus, peaking and loupe
 - photos carry no peaking colour
+- no-processing preview and JPEG parity (calibrated colour matrix, auto WB, highlight-protected tap-to-expose)
+- RAW / DNG with `ExifIFD`, `ActiveArea`, `AsShotNeutral`, and lens-shading gain maps
 
 **Built and installed, not yet tested on a phone:**
 - the pro controls row (ISO, shutter, WB, EV) and the app's own metering
 - the gallery: grid, viewer gestures, share, info, trash and undo
 - front camera
 - haptics
-- RAW / DNG. The DNG writer passes a unit test, and LibRaw develops a synthetic DNG it wrote
-  correctly. No DNG from a real shot has been checked yet.
 
 ## Things to check while using it
 
@@ -37,8 +37,9 @@
   - Exposure on a tap, mirrored preview, unmirrored photos.
   - The orientation of photos taken in landscape.
 - **Long exposures** (shutter over 1/15 s): the live picture stays smooth, and the photo gets
-  the real exposure.
-- **Metering** with only ISO or only shutter set: it settles and doesn't hunt.
+  the real exposure (`CAPTURE_INTENT_MANUAL`).
+- **Metering & Auto WB**: ISO/shutter priority, tap-to-expose, and closed-loop auto WB settle
+  cleanly without hunting across indoor and daylight lighting.
 
 ## Next
 
