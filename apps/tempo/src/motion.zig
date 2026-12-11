@@ -349,6 +349,27 @@ test "spring velocity is the derivative of its position" {
     }
 }
 
+test "a list stopped mid spring-back and let go without a drag returns to its edge" {
+    var s: Scroller = .{ .max = 1000, .dim = 800 };
+    s.grab(0);
+    s.drag(-300); // pulled down past the top
+    s.release(0, 0);
+    try testing.expectEqual(.spring, s.mode);
+    const t = 60 * std.time.ns_per_ms;
+    try testing.expect(s.update(t));
+    try testing.expect(s.pos < 0);
+    // A finger stops it there (as Ui.down does), then lifts without moving (as Ui.up does).
+    s.grab(t);
+    s.mode = .idle;
+    const stopped = s.pos;
+    s.release(0, t);
+    try testing.expectEqual(.spring, s.mode);
+    try testing.expectApproxEqAbs(stopped, s.back.get(t), 1e-3);
+    var at: u64 = t;
+    while (s.update(at)) at += 8 * std.time.ns_per_ms;
+    try testing.expectEqual(@as(f32, 0), s.pos);
+}
+
 test "rubber band gives less the further it is pulled, never past the viewport" {
     try testing.expect(rubber(100, 800) < 100);
     try testing.expect(rubber(200, 800) - rubber(100, 800) < rubber(100, 800));

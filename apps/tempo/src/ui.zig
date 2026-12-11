@@ -114,6 +114,8 @@ const Gesture = struct {
     kind: enum { pending, scroll, swipe, dial, reorder, hold, menu, dead } = .pending,
     /// The finger stopped a moving list: not a tap.
     caught: bool = false,
+    /// The finger stopped the list (fast or not); it is let go on lift unless the touch scrolled.
+    held: bool = false,
     crossed: bool = false,
     last_minute: u8 = 0,
     /// The reminder under the finger (its stable slot), for row gestures.
@@ -1030,6 +1032,15 @@ pub const Ui = struct {
         return .{};
     }
 
+    /// Drawn over the scrolling content rather than part of it: dragging these does not scroll,
+    /// and touching them does not stop a moving list.
+    fn floats(h: HitRec) bool {
+        return switch (h.id) {
+            .panel, .hold_hz, .toast, .undo, .banner, .banner_done, .banner_snooze, .nav_focus, .nav_tasks, .fab => true,
+            else => @backingInt(h.id) >= @backingInt(Hit.menu_scrim),
+        };
+    }
+
     fn pressable(h: HitRec) bool {
         return switch (h.id) {
             .none, .panel, .dial, .toast, .banner, .menu_scrim, .sheet_scrim, .sheet, .grip => false,
@@ -1050,17 +1061,20 @@ pub const Ui = struct {
 
     pub fn down(u: *Ui, x: f32, y: f32, now: u64) void {
         var g: Gesture = .{ .x0 = x, .y0 = y, .x = x, .y = y, .last_y = y, .t0 = now };
-        const tab: usize = @backingInt(u.st.tab);
-        const sc = &u.scroll[tab];
-        if (sc.mode == .fling or sc.mode == .spring) {
+        g.hit = u.hitAt(x, y);
+        // A finger on a moving list stops it, and that touch is not a tap. Only on the list
+        // itself: the tab bar, the + button and the other controls floating over it (and the
+        // header above it) take their taps even while the list moves.
+        const sc = &u.scroll[@backingInt(u.st.tab)];
+        if (y >= u.vp_top and !floats(g.hit) and sc.update(now)) {
             const fast = sc.mode == .spring or @abs(sc.decay.velocity(now)) > 150;
             sc.grab(now);
             sc.mode = .idle;
             g.caught = fast;
+            g.held = true;
         }
         u.vel.reset();
         u.vel.add(now, -y);
-        g.hit = u.hitAt(x, y);
 
         if (u.menu.open) {
             // Tap-to-choose: press, slide and release work again.
@@ -1140,11 +1154,7 @@ pub const Ui = struct {
                 const rowish = g.hit.id == .row or g.hit.id == .check or g.hit.id == .play;
                 if (rowish and @abs(dx) > @abs(dy) * 1.2) {
                     g.kind = .swipe;
-                } else if (g.hit.id == .panel or g.hit.id == .hold_hz or g.hit.id == .toast or g.hit.id == .undo or
-                    g.hit.id == .banner or g.hit.id == .banner_done or g.hit.id == .banner_snooze or
-                    @backingInt(g.hit.id) >= @backingInt(Hit.sheet_scrim) or g.hit.id == .nav_focus or
-                    g.hit.id == .nav_tasks or g.hit.id == .fab)
-                {
+                } else if (floats(g.hit)) {
                     g.kind = .dead;
                 } else {
                     g.kind = .scroll;
@@ -1189,6 +1199,8 @@ pub const Ui = struct {
         u.gesture = null;
         u.press.to(0, now);
         const tab: usize = @backingInt(u.st.tab);
+        // Stopped and let go without a scroll: past an edge, it springs back from where it stopped.
+        if (g.held and g.kind != .scroll) u.scroll[tab].release(0, now);
         switch (g.kind) {
             .pending => {
                 if (g.hit.contains(x, y, u.d(12)) and !g.caught) u.activate(g.hit, x, y, now, wall);
@@ -1245,6 +1257,7 @@ pub const Ui = struct {
     pub fn cancel(u: *Ui, now: u64) void {
         if (u.gesture) |g| {
             u.press.to(0, now);
+            if (g.held and g.kind != .scroll) u.scroll[@backingInt(u.st.tab)].release(0, now);
             switch (g.kind) {
                 .swipe => u.rows[g.slot].swipe.to(0, now),
                 .scroll => u.scroll[@backingInt(u.st.tab)].release(0, now),
