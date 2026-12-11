@@ -42,7 +42,7 @@ const marks = [_]f32{ 0, 3, 1, 0.5, 0.2, 0.1, 0.05 };
 
 /// The dial: a dark strip along `strip`, ticks sliding under a yellow mark at its middle, and
 /// the distance above the mark.
-pub fn dial(g: *Gpu, font: *const Font, strip: Rect, p: f32, dp: f32) void {
+pub fn dial(g: *Gpu, font: *Font, strip: Rect, p: f32, dp: f32) void {
     g.shape(strip, 0, 0, .{ 0, 0, 0, 0.45 });
     const cx = strip.x + strip.w / 2;
     const travel = strip.w * 1.6;
@@ -71,7 +71,7 @@ pub fn dial(g: *Gpu, font: *const Font, strip: Rect, p: f32, dp: f32) void {
 
 /// Where a tap focused. `age_ms` animates it in (shrinking onto the point) and down (dimmer
 /// after a while); `state` is the camera's autofocus state.
-pub fn ring(g: *Gpu, font: *const Font, x: f32, y: f32, dp: f32, age_ms: f32, state: u8, locked: bool) void {
+pub fn ring(g: *Gpu, font: *Font, x: f32, y: f32, dp: f32, age_ms: f32, state: u8, locked: bool) void {
     const in = std.math.clamp(age_ms / 180, 0, 1);
     const ease = 1 - (1 - in) * (1 - in);
     const r = (46 - 12 * ease) * dp;

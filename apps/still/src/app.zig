@@ -229,10 +229,10 @@ const App = struct {
                 self.since("window");
                 self.gpu.attach(window) catch |e| log.err("app: can't draw: {t}", .{e});
                 self.since("drawing set up");
-                if (!self.font.ready() and self.gpu.ready()) if (self.env) |env| {
-                    self.font.make(env, &self.gpu, 16 * self.glue.density) catch |e| log.err("app: no text: {t}", .{e});
+                if (!self.font.ready()) {
+                    self.font.load() catch |e| log.err("app: no text: {t}", .{e});
                     self.since("text ready");
-                };
+                }
                 self.layout = Layout.of(self.gpu.width, self.gpu.height, self.glue.density);
                 self.dirty = true;
                 self.draw();

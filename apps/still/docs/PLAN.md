@@ -2,6 +2,18 @@
 
 ## Status
 
+**Moved into zroid-tools and onto zui (2026-12-11)**, its history kept. Its text and thread handoff
+now come from zui; the camera, the GPU drawing and the Android glue are still its own.
+- Text: Android used to draw the letters once at 16 dp (its Java Canvas, over JNI), and the GPU
+  scaled that bitmap to every other size. Now zui rasterises Inter SemiBold at each size's exact
+  pixel size, with kerning and digits all one width. Checked on a phone at the same weight as
+  before, and sharper at 12 and 20 dp.
+- Measured on a Nothing phone, warm starts, against the build before the move: the first live
+  picture at 350–480 ms, median 377 over 10 starts (before: 430–480 ms, median 440 over 4). The
+  ranges overlap, so: no slower, perhaps a little faster. Making a text size takes 1–4 ms (up to
+  14 ms on the first start after an install); memory 47.4 MB PSS (before: 48.7).
+- Before the move, a release build from the new place was byte-identical to one from the old repo.
+
 **Tested on a phone:**
 - startup speed, with the first live picture in about 0.4–0.7 s
 - shutter delay, with the exposure starting about 110–150 ms after the press
@@ -44,6 +56,7 @@
 ## Next
 
 1. **Review fixes**, from using it for a few days.
+   - More of zui as it gains an Android layer: the log (logcat), the EGL glue and the input.
 2. **On-device test pass** over adb for everything listed above.
 3. **Polish:**
    - an animation when switching cameras;
@@ -62,7 +75,7 @@
   - photos, DNGs, screenshots or logs from a real phone;
   - device serial numbers;
   - local paths;
-  - keystores or any signing key. `.gitignore` covers `*.keystore` and `*.apk`.
+  - keystores or any signing key. The root `.gitignore` covers `*.keystore`, `*.jks` and `*.apk`.
 - The debug key's password, `android`, is Android's public default, not a secret. A release key
   must never be committed or written into the scripts.
 - The app itself:

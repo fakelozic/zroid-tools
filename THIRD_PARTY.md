@@ -17,6 +17,14 @@ licences. Each is listed here with where it lives in this repository.
 - **Noto Serif (SIL Open Font License 1.1):** `apps/tempo/src/fonts/NotoSerif-Italic.ttf`,
   licence in `apps/tempo/src/fonts/LICENSE-NotoSerif.txt`.
 
+## still (`apps/still`)
+
+- **Inter (SIL Open Font License 1.1):** `apps/still/src/fonts/Inter-SemiBold.ttf`, Inter 4.001
+  subset to the letters still writes, by Rasmus Andersson (<https://github.com/rsms/inter>),
+  licence in `apps/still/src/fonts/LICENSE-Inter.txt`.
+- still draws text with zui's font reader and rasteriser (MIT, <https://github.com/fakelozic/zui>),
+  which includes the same font-rs port (Apache License 2.0) as the kit's.
+
 ## The kit (`shared/android/kit`)
 
 - **font-rs rasteriser (Apache License 2.0):** `shared/android/kit/raster.zig`, the same port as

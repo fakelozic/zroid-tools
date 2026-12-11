@@ -14,7 +14,7 @@ const jni = @import("jni.zig");
 const log = @import("log.zig");
 const store = @import("store.zig");
 const library = @import("library.zig");
-const sync = @import("sync.zig");
+const sync = @import("zui").os.sync;
 
 pub const std_options: std.Options = .{ .logFn = log.stdLog };
 pub const panic = std.debug.FullPanic(log.panic);

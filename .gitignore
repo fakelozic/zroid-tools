@@ -2,3 +2,5 @@
 zig-out/
 *.keystore
 *.jks
+*.apk
+zig-pkg/

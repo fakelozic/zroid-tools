@@ -1,0 +1,15 @@
+.{
+    .name = .zroid_tools,
+    .version = "0.1.0",
+    .fingerprint = 0x6731e0650807c2ac,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        // zui at a pushed commit. To work on both at once, point it at a checkout instead:
+        // `.zui = .{ .path = "../zui" },`
+        .zui = .{
+            .url = "git+https://github.com/fakelozic/zui#709dde4f2473de59323e90577215992a800f88c25eeb3ed11fc413e5717c1690",
+            .hash = "zui-0.0.0-AKvLmLJTJwBtOcAKspNH6ybXf7qh41AOMXwPbWrNd9dR",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "apps", "shared", "LICENSE", "README.md", "THIRD_PARTY.md" },
+}

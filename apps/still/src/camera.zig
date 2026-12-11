@@ -9,7 +9,7 @@ const std = @import("std");
 const c = @import("c");
 const log = @import("log.zig");
 const store = @import("store.zig");
-const sync = @import("sync.zig");
+const sync = @import("zui").os.sync;
 const dng = @import("dng.zig");
 const linux = std.os.linux;
 

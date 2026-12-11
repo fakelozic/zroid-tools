@@ -134,7 +134,7 @@ pub const Gallery = struct {
             .max => if (self.max) |m| m.id == id else false,
         };
         if (have) return;
-        const key = id * 4 + @intFromEnum(size);
+        const key = id * 4 + @backingInt(size);
         if (self.asked.contains(key)) return;
         self.asked.put(std.heap.c_allocator, key, {}) catch return;
         library.want(id, size);
@@ -146,7 +146,7 @@ pub const Gallery = struct {
         var changed = false;
         while (library.take()) |d| {
             defer std.heap.c_allocator.free(d.pixels);
-            _ = self.asked.remove(d.id * 4 + @intFromEnum(d.size));
+            _ = self.asked.remove(d.id * 4 + @backingInt(d.size));
             if (d.size == .thumb and d.fresh) self.added(d.id);
             if (!self.has(d.id)) continue;
             const t: Tex = .{ .tex = g.uploadImage(d.w, d.h, d.stride, d.pixels.ptr), .w = d.w, .h = d.h, .full_w = d.full_w, .full_h = d.full_h };
@@ -717,7 +717,7 @@ pub const Gallery = struct {
     // -----------------------------------------------------------------------------------------
     // Drawing
 
-    pub fn draw(self: *Gallery, g: *Gpu, font: *const Font) void {
+    pub fn draw(self: *Gallery, g: *Gpu, font: *Font) void {
         switch (self.view) {
             .grid => self.drawGrid(g, font),
             .photo => self.drawPhoto(g, font),
@@ -726,7 +726,7 @@ pub const Gallery = struct {
         if (self.toast != null) self.drawToast(g, font);
     }
 
-    fn drawGrid(self: *Gallery, g: *Gpu, font: *const Font) void {
+    fn drawGrid(self: *Gallery, g: *Gpu, font: *Font) void {
         const dp = self.dp;
         const n = self.photos.items.len;
         if (n == 0) {
@@ -759,7 +759,7 @@ pub const Gallery = struct {
         font.draw(g, count, self.w - 16 * dp - font.width(count, 13 * dp), 38 * dp, 13 * dp, grey);
     }
 
-    fn drawPhoto(self: *Gallery, g: *Gpu, font: *const Font) void {
+    fn drawPhoto(self: *Gallery, g: *Gpu, font: *Font) void {
         const dp = self.dp;
         const step = self.w + 16 * dp;
         // Pulled down: the black behind fades so it's clear letting go closes it.
@@ -798,7 +798,7 @@ pub const Gallery = struct {
         if (self.info) |*info| if (self.current()) |p| if (p.id == info.id) self.drawInfo(g, font, info.buf[0..info.len]);
     }
 
-    fn drawInfo(self: *Gallery, g: *Gpu, font: *const Font, text: []const u8) void {
+    fn drawInfo(self: *Gallery, g: *Gpu, font: *Font, text: []const u8) void {
         const dp = self.dp;
         var lines: usize = 0;
         var it = std.mem.splitScalar(u8, text, '\n');
@@ -821,7 +821,7 @@ pub const Gallery = struct {
         }
     }
 
-    fn drawToast(self: *Gallery, g: *Gpu, font: *const Font) void {
+    fn drawToast(self: *Gallery, g: *Gpu, font: *Font) void {
         const dp = self.dp;
         const r = self.toastRect();
         g.shape(r, 14 * dp, 0, .{ 0.16, 0.16, 0.16, 0.96 });

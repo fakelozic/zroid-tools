@@ -6,7 +6,7 @@ const std = @import("std");
 const c = @import("c");
 const jni = @import("jni.zig");
 const log = @import("log.zig");
-const sync = @import("sync.zig");
+const sync = @import("zui").os.sync;
 const library = @import("library.zig");
 const dng = @import("dng.zig");
 const linux = std.os.linux;
@@ -301,8 +301,8 @@ fn fileName(buf: []u8, wall_ms: i64, ext: []const u8) [:0]const u8 {
     var tm: Tm = std.mem.zeroes(Tm);
     _ = localtime_r(&secs, &tm);
     return std.mem.printSentinel(buf, "STILL_{d:0>4}{d:0>2}{d:0>2}_{d:0>2}{d:0>2}{d:0>2}_{d:0>3}.{s}", .{
-        @as(u32, @intCast(tm.year + 1900)), @as(u32, @intCast(tm.mon + 1)), @as(u32, @intCast(tm.mday)),
-        @as(u32, @intCast(tm.hour)),        @as(u32, @intCast(tm.min)),     @as(u32, @intCast(tm.sec)),
-        @as(u32, @intCast(@mod(wall_ms, 1000))),                            ext,
+        @as(u32, @intCast(tm.year + 1900)),      @as(u32, @intCast(tm.mon + 1)), @as(u32, @intCast(tm.mday)),
+        @as(u32, @intCast(tm.hour)),             @as(u32, @intCast(tm.min)),     @as(u32, @intCast(tm.sec)),
+        @as(u32, @intCast(@mod(wall_ms, 1000))), ext,
     }, 0) catch "STILL";
 }

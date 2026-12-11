@@ -1,4 +1,0 @@
-zig-out/
-.zig-cache/
-*.apk
-*.keystore

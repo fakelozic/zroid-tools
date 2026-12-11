@@ -213,7 +213,7 @@ pub fn autoButton(strip: Rect, dp: f32) [3]f32 {
 }
 
 /// A dial of stops: `pos` is the stop under the mark (fractional while dragging).
-pub fn stopDial(g: *Gpu, font: *const Font, strip: Rect, control: Control, pos: f32, auto: bool, dp: f32) void {
+pub fn stopDial(g: *Gpu, font: *Font, strip: Rect, control: Control, pos: f32, auto: bool, dp: f32) void {
     g.shape(strip, 0, 0, .{ 0, 0, 0, 0.45 });
     const cx = strip.x + strip.w / 2;
     const step = step_dp * dp;
@@ -240,7 +240,7 @@ pub fn stopDial(g: *Gpu, font: *const Font, strip: Rect, control: Control, pos: 
     drawAuto(g, font, strip, auto, dp);
 }
 
-pub fn drawAuto(g: *Gpu, font: *const Font, strip: Rect, auto: bool, dp: f32) void {
+pub fn drawAuto(g: *Gpu, font: *Font, strip: Rect, auto: bool, dp: f32) void {
     const a = autoButton(strip, dp);
     if (auto) {
         g.circle(a[0], a[1] - 6 * dp, 15 * dp, 0, yellow);
@@ -260,7 +260,7 @@ pub const Chip = struct {
 };
 
 /// One of the row's buttons: a caption over a value; the value yellow when set by hand.
-pub fn chip(g: *Gpu, font: *const Font, cx: f32, cy: f32, w: f32, dp: f32, c: Chip) void {
+pub fn chip(g: *Gpu, font: *Font, cx: f32, cy: f32, w: f32, dp: f32, c: Chip) void {
     const h = 46 * dp;
     if (c.open) g.shape(.{ .x = cx - w / 2, .y = cy - h / 2, .w = w, .h = h }, 12 * dp, 0, .{ 1, 1, 1, 0.14 });
     const fade: f32 = if (c.dim) 0.35 else 1;

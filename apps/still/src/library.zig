@@ -8,7 +8,7 @@ const c = @import("c");
 const jni = @import("jni.zig");
 const log = @import("log.zig");
 const store = @import("store.zig");
-const sync = @import("sync.zig");
+const sync = @import("zui").os.sync;
 const linux = std.os.linux;
 
 pub const Photo = struct {

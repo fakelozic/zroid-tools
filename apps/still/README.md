@@ -2,7 +2,9 @@
 
 A fast photo camera for Android that keeps pictures the way the sensor saw them: no noise
 smoothing, no sharpening, no multi-frame tricks. Written in Zig as a `NativeActivity`: no Java
-or Kotlin of its own, and no Gradle.
+or Kotlin of its own, and no Gradle. Its text and threads come from
+[zui](https://github.com/fakelozic/zui); the camera, the GPU drawing and the Android glue are its
+own until zui has an Android layer.
 
 ## What it does
 
@@ -37,17 +39,13 @@ lets an app manage the photos it saved itself.
 
 ## Building
 
-You need:
-
-- Zig 0.17
-- the Android SDK: `platforms;android-37.0`, `build-tools;37.0.0` and `ndk;30.0.16248370`, in
-  `~/Android/Sdk` or `$ANDROID_HOME`
-- a JDK, for `keytool` and `apksigner`
+From the repository's root, with what [the root README](../../README.md#building) lists:
 
 ```sh
-scripts/apk.sh            # zig-out/still.apk, release-safe build
-scripts/apk.sh install    # ... and install it over adb
-OPTIMIZE=fast scripts/apk.sh
+shared/android/apk.sh still            # zig-out/still.apk, release-safe build
+shared/android/apk.sh still install    # ... and install it over adb
+OPTIMIZE=fast shared/android/apk.sh still
+zig build test-still                   # the tests that run on the PC: the DNG writer, the text bake
 ```
 
 The APK is signed with the standard Android debug key, which the script creates if missing. The
@@ -67,12 +65,16 @@ To read the app's log: `adb logcat -s still`
 | `src/focus.zig` | the focus ring and the manual focus dial |
 | `src/overlay.zig` | grid, level, icons |
 | `src/gpu.zig` | EGL / OpenGL ES 3 drawing |
-| `src/text.zig` | text, rendered by Android once into a texture atlas |
+| `src/text.zig` | text: zui lays it out; one texture per size, made when the size is first drawn |
+| `src/text_bake.zig` | each size's letters, rasterised by zui and packed into one bitmap (tested on the PC) |
+| `src/fonts/` | Inter SemiBold, subset to the letters still writes (18 KB), and its licence |
 | `src/store.zig` | saving JPEG and DNG through MediaStore |
 | `src/dng.zig` | the DNG writer |
 | `src/library.zig` | listing, decoding, sharing and trashing the app's photos |
 | `src/gallery.zig` | the gallery's grid and viewer |
 | `src/settings.zig` | the few things remembered between runs |
 | `src/jni.zig` | calls into Android's Java side |
+| `src/pure_tests.zig` | the tests that need no Android |
+| `still.zig` | still's part of the repo build: `libstill.so`, linked against the NDK and zui |
 
 Status and what's next: [docs/PLAN.md](docs/PLAN.md).

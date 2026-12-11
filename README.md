@@ -7,6 +7,7 @@ library (`NativeActivity`) drawn on the GPU, packed into an APK by one shell scr
 | --- | --- |
 | [Tempo](apps/tempo) | a focus timer and task list, with reminders |
 | [Calculator](apps/calculator) | an everyday calculator, with history and three themes |
+| [still](apps/still) | a fast camera that keeps pictures the way the sensor saw them, with RAW |
 
 A sound meter is planned.
 
@@ -33,11 +34,15 @@ You need:
   `jdk.compiler` module is enough: the script runs `java -m jdk.compiler/...` and needs no
   `javac` command.
 
+The build fetches [zui](https://github.com/fakelozic/zui), the Zig UI library the apps are moving
+onto, at the commit `build.zig.zon` names. still uses its text and threads already.
+
 ```sh
 zig build                              # every app's native library, in zig-out/lib/
 zig build test                         # every app's tests that run on the PC
 shared/android/apk.sh tempo            # zig-out/tempo.apk
 shared/android/apk.sh tempo install    # ... and install it over adb
+shared/android/apk.sh still install    # any app by its folder name
 ```
 
 APKs are signed with the standard Android debug key unless `KEYSTORE` (and `KEYSTORE_PASS`) name
