@@ -12,9 +12,8 @@
 // (`State.applyActions`). "+15 min" also sets the next alarm here, so the reminder comes back
 // even if Tempo isn't opened.
 //
-// When the phone is locked or asleep, Android opens the full-screen intent instead of only
-// showing the notification: TempoActivity, which then shows over the lock screen with the
-// reminder's real banner.
+// On a locked phone this is only a notification: no full-screen intent, so Tempo itself never
+// opens over the lock screen (that was tried, and wasn't wanted).
 package io.github.fakelozic.tempo;
 
 import android.app.AlarmManager;
@@ -62,15 +61,10 @@ public final class Alarm extends BroadcastReceiver {
         boolean reminder = intent.getIntExtra("index", -1) >= 0;
 
         // A tap opens Tempo (or brings it back to the front).
-        Intent open = new Intent(context, TempoActivity.class)
+        Intent open = new Intent(Intent.ACTION_MAIN)
+                .setClassName(context, "android.app.NativeActivity")
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
         PendingIntent tap = PendingIntent.getActivity(context, 0, open,
-                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        // Locked or asleep: Tempo itself, over the lock screen.
-        Intent alert = new Intent(context, TempoActivity.class)
-                .putExtra(TempoActivity.ALERT, true)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
-        PendingIntent full = PendingIntent.getActivity(context, id, alert,
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
 
         Icon icon = Icon.createWithResource(context, iconId(context));
@@ -83,7 +77,6 @@ public final class Alarm extends BroadcastReceiver {
                 .setWhen(System.currentTimeMillis())
                 .setShowWhen(true)
                 .setContentIntent(tap)
-                .setFullScreenIntent(full, true)
                 .setAutoCancel(true);
         if (reminder) {
             b.addAction(new Notification.Action.Builder(icon, "+15 min", button(context, intent, SNOOZE)).build());

@@ -16,6 +16,8 @@ const perf_mod = @import("perf.zig");
 const editor = @import("editor.zig");
 const db_mod = @import("db.zig");
 const notify = @import("notify.zig");
+const haptics_mod = @import("haptics.zig");
+const Pacing = @import("pacing.zig").Pacing;
 
 const id_events = 1;
 const id_input = 2;
@@ -43,7 +45,8 @@ const App = struct {
     period_ns: u64 = 11_111_111,
     last_vsync: u64 = 0,
     env: ?jni.Env = null,
-    haptics: jni.Haptics = .{},
+    /// Vibrations, made on a thread of their own (haptics.zig).
+    haptics: haptics_mod.Worker = .{},
     pointer: i32 = -1,
     keep_on: bool = false,
     bars_light: ?bool = null,
@@ -62,6 +65,8 @@ const App = struct {
     /// This thread's CPU time over the same frames (the wall time less blocking).
     thread_ns_sum: u64 = 0,
     gl_errors: u32 = 0,
+    /// The opt-in log of late frames (pacing.zig, `debug.tempo.late`).
+    pacing: Pacing = .{},
 
     fn visible(self: *const App) bool {
         return self.resumed and self.gpu.ready();
@@ -174,7 +179,7 @@ const App = struct {
                 }
                 if (self.input) |q| c.AInputQueue_detachLooper(q);
                 self.input = null;
-                if (self.env) |env| self.haptics.deinit(env);
+                self.haptics.stop();
                 self.gpu.deinit();
                 _ = c.ALooper_removeFd(self.looper, self.glue.bell.fd);
                 self.quit = true;
@@ -284,7 +289,7 @@ const App = struct {
     fn applyEffects(self: *App) void {
         const fx = self.ui.fx;
         self.ui.fx = .{};
-        if (fx.haptic) |kind| if (self.env) |env| self.haptics.feel(env, self.glue.activity.*.clazz, kind);
+        if (fx.haptic) |kind| self.haptics.feel(kind);
         if (fx.ime) |show| {
             // The editor's Java side runs on the main thread (see editor.zig).
             if (show) {
@@ -318,14 +323,17 @@ const App = struct {
         const self: *App = @ptrCast(@alignCast(data.?));
         self.frame_pending = false;
         const vsync: u64 = @intCast(frame_ns);
+        const now = log.now();
         if (self.last_vsync != 0) {
             const gap = vsync -| self.last_vsync;
+            self.pacing.arrived(gap, self.period_ns);
             // Learn actual display period across 60 / 90 / 120 / 144 / 240 Hz displays.
             if (gap > 3 * std.time.ns_per_ms and gap < 25 * std.time.ns_per_ms)
                 self.period_ns = (self.period_ns * 7 + gap) / 8;
         }
         self.last_vsync = vsync;
         if (!self.visible()) return;
+        self.pacing.callback = now -| vsync;
         self.frame(vsync);
     }
 
@@ -347,12 +355,24 @@ const App = struct {
         const moving = self.ui.build(&self.batch, &self.text, &self.perf, present, wall);
         const built = log.now();
         const fade = self.ui.fade;
+        const sum0 = self.gpu.t_sum;
+        const scr0 = self.gpu.t_scr;
         self.gpu.render(&self.batch, self.ui.pal.bg, fade);
         const cpu_ns = log.now() - start;
         self.thread_ns_sum += log.threadCpu() - cpu_start;
         self.build_ns_sum += built - start;
         self.submit_ns_sum += cpu_ns - (built - start);
+        const swap_start = log.now();
         self.gpu.present();
+        if (self.pacing.on) {
+            const p = &self.pacing;
+            const done = log.now();
+            p.work = swap_start - start;
+            p.stages = .{ built - start, self.gpu.t_sum[1] - sum0[1], self.gpu.t_sum[2] - sum0[2], self.gpu.t_scr[0] - scr0[0], self.gpu.t_scr[1] - scr0[1], self.gpu.t_scr[2] - scr0[2] };
+            p.swap = done - swap_start;
+            p.done = done -| vsync;
+            p.thread = log.threadCpu() - cpu_start;
+        }
 
         const allocs = @atomicLoad(u64, &self.counting.count, .monotonic) - allocs_before;
         self.perf.frame_allocs += allocs;
@@ -381,7 +401,9 @@ const App = struct {
             self.ed_synced_len = field.len;
         }
         // debug.tempo.spin redraws every vsync, to measure a still screen's steady cost.
-        if (moving or start < self.ime_poll_until or gpu_mod.spin) self.requestFrame();
+        const more = moving or start < self.ime_poll_until or gpu_mod.spin;
+        self.pacing.drew(more);
+        if (more) self.requestFrame();
     }
 
     fn logStats(self: *App, why: []const u8) void {
@@ -511,6 +533,9 @@ pub fn run(glue: *main.Glue) void {
     self.env = jni.attach(glue.activity.*.vm) catch null;
     defer if (self.env != null) jni.detach(glue.activity.*.vm);
     if (self.env) |env| notify.channels(env, glue.activity.*.clazz);
+    self.haptics.start(glue.activity.*.vm, glue.activity.*.clazz);
+    defer self.haptics.stop();
+    self.pacing = .init();
     _ = c.ALooper_addFd(looper, glue.bell.fd, id_events, c.ALOOPER_EVENT_INPUT, null, null);
 
     while (!self.quit) {
