@@ -3,7 +3,7 @@
 //! Android freezes a backgrounded app's process within seconds, so Tempo can't post these at
 //! the right moment itself. When it goes to the background (`schedule`), it sets an exact alarm
 //! for each one with AlarmManager. The alarm starts the `Alarm` receiver
-//! (android/java/.../Alarm.java), which posts the notification. When Tempo comes back (`clear`),
+//! (android/kotlin/.../Alarm.kt), which posts the notification. When Tempo comes back (`clear`),
 //! the alarms are cancelled and its notifications removed: the app shows the same things itself.
 //!
 //! Everything here runs on the app's thread, through JNI, with the activity as the Context.
@@ -142,7 +142,7 @@ const Alarm = struct {
     }
 
     /// `index` is the reminder's task (-1 for the timer). With `due_ms` (the reminder's due time,
-    /// which a test alarm keeps even though it fires sooner) it tells Alarm.java's Done and
+    /// which a test alarm keeps even though it fires sooner) it tells Alarm.kt's Done and
     /// Snooze buttons which task they act on.
     fn at(a: Alarm, when_ms: i64, id: i32, channel: [*:0]const u8, title: []const u8, text: []const u8, index: i32) Error!void {
         const env = a.env;
@@ -190,7 +190,7 @@ fn clearAll(env: Env, activity: c.jobject) Error!void {
     try env.callVoid(nm, try env.method(env.classOf(nm), "cancelAll", "()V"), &.{});
 }
 
-/// Takes the lines Alarm.java appended to `<dir>/actions.txt` for each Done or Snooze pressed on a
+/// Takes the lines Alarm.kt appended to `<dir>/actions.txt` for each Done or Snooze pressed on a
 /// notification (see `State.applyActions`). The file is renamed first, so a line written meanwhile
 /// starts a new file and waits for next time. Returns what was read, at most `buf.len` bytes.
 pub fn takeActions(dir: []const u8, buf: []u8) []const u8 {

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Android's NativeActivity loads libtempo.so and hands it the window, input and lifecycle.
-     Tempo's only Java is the Alarm receiver, which posts notifications while the app is away. -->
+     Tempo's only Kotlin is the Alarm receiver, which posts notifications while the app is away. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.fakelozic.tempo"
     android:versionCode="1"

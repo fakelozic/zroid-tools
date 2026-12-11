@@ -8,9 +8,9 @@ text code started from zui's `font.zig`.
 
 ## What it shows
 
-- **Almost no Java, and no Gradle.** It's a `NativeActivity` app. The soft keyboard, system
-  bars, haptics and refresh rate go through JNI. The only Java is one small class for
-  notifications (see below).
+- **Almost all Zig, and no Gradle.** It's a `NativeActivity` app. The soft keyboard, system
+  bars, haptics and refresh rate go through JNI. The only other code is one small Kotlin class
+  for notifications (see below); R8 keeps the part of Kotlin's library it uses, about 1 KB.
 - **Notifications while it's away:** when a session ends and when a reminder comes due. Android
   freezes a backgrounded app within seconds, so when Tempo goes to the background it sets exact
   alarms (`src/notify.zig`). An alarm starts the `Alarm` receiver, which posts the notification.
@@ -45,9 +45,10 @@ You need:
 - Zig 0.17.1;
 - the Android SDK, with `platforms;android-37.0`, `build-tools;37.0.0` and `ndk;30.0.16248370`,
   in `~/Android/Sdk` or `$ANDROID_HOME`;
-- a JDK, for `keytool`, `apksigner` and compiling the receiver. A runtime that includes the
-  `jdk.compiler` module is enough: the script runs `java -m jdk.compiler/...` and needs no
-  `javac` command.
+- the Kotlin compiler, for the apps' Android code: `mise install` in the repository gets the
+  version `mise.toml` names (or point `KOTLIN_HOME` at another);
+- a Java runtime, for `keytool`, `apksigner`, the Kotlin compiler and R8, which shrinks the
+  Kotlin to what the app uses.
 
 From the repository root:
 
@@ -118,7 +119,7 @@ from EGL frame timestamps). The perf panel shows both against it. Other switches
 | `src/editor.zig` | the soft keyboard, through a hidden Android `EditText` |
 | `src/jni.zig` | JNI calls: insets, system bars, haptics, refresh rate |
 | `src/notify.zig` | notification channels and permission, and the alarms set while Tempo is away |
-| `android/java/.../Alarm.java` | the receiver: posts a notification when an alarm goes off, and handles its buttons |
+| `android/kotlin/.../Alarm.kt` | the receiver: posts a notification when an alarm goes off, and handles its buttons |
 | `src/state.zig`, `src/db.zig` | what Tempo remembers, saved in SQLite |
 | `src/perf.zig` | per-frame CPU and GPU timing, and the 6 ms frame budget |
 | `src/hint.zig` | tells Android the frame budget and how long each frame took (performance hints) |

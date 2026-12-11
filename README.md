@@ -1,6 +1,6 @@
 # zroid-tools
 
-Small Android apps written in Zig, with almost no Java and no Gradle. Each app is a native
+Small Android apps written in Zig, with a little Kotlin where Android needs it, and no Gradle. Each app is a native
 library (`NativeActivity`) drawn on the GPU, packed into an APK by one shell script.
 
 | App | What it is |
@@ -14,7 +14,7 @@ A sound meter is planned.
 ## Layout
 
 ```
-apps/<app>/            one app: src/, android/ (manifest, res, any Java), <app>.zig, README.md
+apps/<app>/            one app: src/, android/ (manifest, res, any Kotlin), <app>.zig, README.md
 shared/android/        what every app uses
   ndk.zig              building a native Android library with Zig and the NDK
   apk.sh               packing and signing an app's APK
@@ -30,9 +30,10 @@ You need:
 - Zig 0.17.1;
 - the Android SDK, with `platforms;android-37.0`, `build-tools;37.0.0` and `ndk;30.0.16248370`,
   in `~/Android/Sdk` or `$ANDROID_HOME`;
-- a JDK, for `keytool`, `apksigner` and compiling any Java. A runtime that includes the
-  `jdk.compiler` module is enough: the script runs `java -m jdk.compiler/...` and needs no
-  `javac` command.
+- the Kotlin compiler, for the apps' Android code: `mise install` in the repository gets the
+  version `mise.toml` names (or point `KOTLIN_HOME` at another);
+- a Java runtime, for `keytool`, `apksigner`, the Kotlin compiler and R8, which shrinks the
+  Kotlin to what the app uses.
 
 The build fetches [zui](https://github.com/fakelozic/zui), the Zig UI library the apps are moving
 onto, at the commit `build.zig.zon` names. still uses its text and threads already.

@@ -280,7 +280,7 @@ pub const State = extern struct {
         return null;
     }
 
-    /// Applies the notification buttons pressed while Tempo was away. Alarm.java writes one line
+    /// Applies the notification buttons pressed while Tempo was away. Alarm.kt writes one line
     /// per press: `done <index> <due_ms>` or `snooze <index> <due_ms> <new_due_ms>`. A line counts
     /// only while task `index` is not done and still has that due time, so a stale, repeated or
     /// garbled line changes nothing; chained snoozes match one after the other. Returns how many

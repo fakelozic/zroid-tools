@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Builds zig-out/<app>.apk for apps/<app>: lib<app>.so (zig build) plus the app's manifest,
-# resources and Java, signed. No Gradle: javac, d8, aapt2, zipalign and apksigner.
+# resources and Kotlin, signed. No Gradle: kotlinc, R8, aapt2, zipalign and apksigner.
 #   shared/android/apk.sh <app>            release-safe build
 #   shared/android/apk.sh <app> install    ... then install it on the phone over adb
+# kotlinc comes from mise (mise.toml); KOTLIN_HOME points at another Kotlin compiler.
 # OPTIMIZE picks another zig build mode. KEYSTORE picks the signing key (default: the standard
 # Android debug key, made if missing). An app's updates must always be signed with the same key.
 set -euo pipefail
@@ -31,15 +32,21 @@ fi
 rm -rf "$OUT" && mkdir -p "$OUT/stage/lib/arm64-v8a"
 cp "zig-out/lib/lib$APP.so" "$OUT/stage/lib/arm64-v8a/"
 "$TOOLS/aapt2" compile --dir "$DIR/android/res" -o "$OUT/res.zip"
-"$TOOLS/aapt2" link -I "$ANDROID_JAR" --manifest "$DIR/android/AndroidManifest.xml" -o "$OUT/base.apk" "$OUT/res.zip"
-# The app's Java, if it has any. javac comes from the JDK's own module, so a Java runtime with
-# jdk.compiler is enough; d8 turns the classes into classes.dex.
-if [[ -d $DIR/android/java ]]; then
-    mkdir -p "$OUT/classes" "$OUT/dex"
-    java -m jdk.compiler/com.sun.tools.javac.Main -source 17 -target 17 -Xlint:-options \
-        -classpath "$ANDROID_JAR" \
-        -d "$OUT/classes" $(find "$DIR/android/java" -name '*.java')
-    "$TOOLS/d8" --min-api 31 --lib "$ANDROID_JAR" --output "$OUT/dex" $(find "$OUT/classes" -name '*.class')
+# --proguard writes keep rules for every class the manifest names (an app's receivers).
+"$TOOLS/aapt2" link -I "$ANDROID_JAR" --manifest "$DIR/android/AndroidManifest.xml" -o "$OUT/base.apk" \
+    --proguard "$OUT/keep.pro" "$OUT/res.zip"
+# The app's Kotlin, if it has any. R8 turns it into classes.dex and keeps only the code those
+# classes reach, so Kotlin's standard library (1.9 MB) adds about 1 KB.
+if [[ -d $DIR/android/kotlin ]]; then
+    KOTLIN_HOME=${KOTLIN_HOME:-$(mise where kotlin)/kotlinc}
+    mkdir -p "$OUT/dex"
+    "$KOTLIN_HOME/bin/kotlinc" -jvm-target 17 -no-reflect -Werror -classpath "$ANDROID_JAR" \
+        -d "$OUT/classes.jar" $(find "$DIR/android/kotlin" -name '*.kt')
+    # The JetBrains null annotations are read at compile time only: on the classpath, not in the APK.
+    java -cp "$TOOLS/lib/d8.jar" com.android.tools.r8.R8 --release --min-api 31 --lib "$ANDROID_JAR" \
+        --classpath "$KOTLIN_HOME/lib/annotations-13.0.jar" \
+        --pg-conf "$OUT/keep.pro" --pg-conf shared/android/r8.pro --output "$OUT/dex" \
+        "$OUT/classes.jar" "$KOTLIN_HOME/lib/kotlin-stdlib.jar"
     (cd "$OUT/dex" && zip -q ../base.apk classes.dex)
 fi
 # Stored, not compressed, so Android maps the library straight from the APK.

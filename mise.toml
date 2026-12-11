@@ -1,0 +1,3 @@
+[tools]
+# The Kotlin compiler for the apps' Android code (shared/android/apk.sh). `mise install` gets it.
+kotlin = "2.5.0"
