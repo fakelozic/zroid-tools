@@ -1,11 +1,10 @@
-# Tempo (Android demo)
+# Tempo
 
 A focus timer and task list for Android, written in Zig 0.17.1 and drawn entirely on the GPU.
 
-It is a **standalone spike, not built on zui**. zui doesn't run on Android yet. Tempo exists to
-try out, on real phones, what zui's Android backend and GPU painter will need. What it taught is
-written up in §10 of [docs/research-2026-12-10-cross-platform.md](../../docs/research-2026-12-10-cross-platform.md).
-The text code started from zui's `font.zig`.
+Tempo started in [zui](https://github.com/fakelozic/zui) as a spike, to try out on real phones what
+zui's Android backend and GPU painter will need. It moved here once people started using it. Its
+text code started from zui's `font.zig`.
 
 ## What it shows
 
@@ -53,11 +52,15 @@ You need:
   `jdk.compiler` module is enough: the script runs `java -m jdk.compiler/...` and needs no
   `javac` command.
 
+From the repository root:
+
 ```sh
-scripts/apk.sh            # zig-out/tempo.apk, release-safe build
-scripts/apk.sh install    # ... and install it over adb
-zig build test            # the parts that don't need a phone, run on the PC
+shared/android/apk.sh tempo            # zig-out/tempo.apk, release-safe build
+shared/android/apk.sh tempo install    # ... and install it over adb
+zig build test-tempo                   # the parts that don't need a phone, run on the PC
 ```
+
+Tempo's part of the build is [tempo.zig](tempo.zig); the root `build.zig` calls it.
 
 The APK is signed with the standard Android debug key. The script creates the key if it's
 missing. The app needs Android 12 (API 31) or later and a 64-bit ARM phone. Its permissions are
@@ -112,15 +115,16 @@ positions are for a 1080×2400 screen.
 | `src/perf.zig` | per-frame CPU and GPU timing |
 | `src/sync.zig`, `src/log.zig` | a small futex mutex, and logging to logcat |
 | `src/pure_tests.zig` | the tests that run on the PC |
+| `tempo.zig` | Tempo's part of the repo build |
 
 ## Third-party code
 
 - `src/raster.zig`: a Zig port of font-rs's rasteriser, under the Apache License 2.0 (the notice
-  is in the file; the full text is in zui's [THIRD_PARTY.md](../../THIRD_PARTY.md)).
+  is in the file; the full text is in [THIRD_PARTY.md](../../THIRD_PARTY.md)).
 - `third_party/sqlite3.c`, `sqlite3.h`: the SQLite 3.55.0 amalgamation, in the public domain.
 - `src/fonts/Inter-*.ttf`, `InterDisplay-Light.ttf`: Inter, under the SIL Open Font License
   (`src/fonts/LICENSE-Inter.txt`).
 - `src/fonts/NotoSerif-Italic.ttf`: Noto Serif, under the SIL Open Font License
   (`src/fonts/LICENSE-NotoSerif.txt`).
 
-Everything else is under zui's [license](../../LICENSE).
+Everything else is under the repository's [MIT license](../../LICENSE).
