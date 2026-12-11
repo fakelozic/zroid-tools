@@ -6,6 +6,13 @@ const std = @import("std");
 
 pub const ring = 256;
 
+/// What a frame may cost, CPU and GPU each: 6 ms. On the CPU that is everything the frame thread
+/// does for a frame, from its callback to the end of the swap. A 120 Hz frame is 8.33 ms; the rest
+/// is margin for a busy moment, so a frame that fits never comes close to a miss. At lower refresh
+/// rates the frame period is longer and 6 ms still holds.
+pub const budget_ns: u64 = 6 * std.time.ns_per_ms;
+pub const budget_us: f32 = @floatFromInt(budget_ns / std.time.ns_per_us);
+
 pub const Perf = struct {
     cpu_us: [ring]f32 = @splat(0),
     gpu_us: [ring]f32 = @splat(0),
@@ -14,6 +21,9 @@ pub const Perf = struct {
     head: usize = 0,
     len: usize = 0,
     gpu_len: usize = 0,
+    /// The GPU numbers are when each frame was ready, counted from its start (frame timestamps),
+    /// not the GPU's own time (a timer query).
+    gpu_done: bool = false,
     frames: u64 = 0,
     instances: usize = 0,
     draw_calls: u32 = 1,

@@ -4,10 +4,17 @@
 //!
 //!   late: gap 16.70 ms | prev: callback +1.4, work 5.1 (build 0.4, upload 0.0, blur 1.2,
 //!         clear 0.6, backdrop 0.1, draws 0.2), swap 2.3, done +8.8 ms; cpu time 6.8 ms on cpu2
-//!   animation: 122 frames, 1 late
+//!   animation: 122 frames, 1 late, 3 over budget (worst 7.2 ms)
+//!
+//! "Over budget" counts frames whose CPU work (callback start to the end of the swap) took longer
+//! than `perf.budget_ns` (6 ms).
 //!
 //! `debug.tempo.late 2` also logs every frame's vsync and the time its animations were sampled at
-//! (`frame: <vsync ns> <sample ns>`), to check that animation time advances evenly.
+//! (`frame: <vsync ns> <sample ns>`), to check that animation time advances evenly, and each
+//! frame's work (`work: <ms, swap included> | <build> <upload> <blur> <clear> <backdrop> <draws> |
+//! swap <ms> | passes <n> | instances <n> | ready <ms> | cpu<n>`; scripts/budget.sh and bench.sh
+//! read these). "ready" is an earlier frame's time from the start of its work until the GPU had
+//! finished drawing it (EGL frame timestamps; 0 when none arrived).
 //!
 //! A miss is a frame whose callback came 1.5 vsyncs or more after the previous frame's, when the
 //! previous frame had asked for it (an animation was running). A frame asked for later by a touch
@@ -23,6 +30,7 @@
 const std = @import("std");
 const c = @import("c");
 const log = @import("log.zig");
+const budget = @import("perf.zig").budget_ns;
 
 pub const Pacing = struct {
     on: bool = false,
@@ -38,9 +46,17 @@ pub const Pacing = struct {
     done: u64 = 0,
     thread: u64 = 0,
     cpu: usize = 0,
+    /// Offscreen passes (blur source draws and Kawase steps) and instances, for the trace.
+    passes: u32 = 0,
+    instances: usize = 0,
+    /// The newest ready time that arrived this frame (an earlier frame's: start of its work to
+    /// its GPU work done, from EGL frame timestamps), or 0.
+    ready: u64 = 0,
     /// This animation so far.
     frames: u32 = 0,
     late: u32 = 0,
+    over: u32 = 0,
+    worst: u64 = 0,
 
     /// Reads `debug.tempo.late`.
     pub fn init() Pacing {
@@ -49,6 +65,7 @@ pub const Pacing = struct {
         const on = n > 0 and (buf[0] == '1' or buf[0] == '2');
         const trace = n > 0 and buf[0] == '2';
         if (on) log.info("pacing: logging late frames{s} (debug.tempo.late)", .{if (trace) " and every frame's times" else ""});
+        pin();
         return .{ .on = on, .trace = trace };
     }
 
@@ -77,10 +94,43 @@ pub const Pacing = struct {
         _ = std.os.linux.getcpu(&p.cpu, null);
         p.chained = more;
         p.frames += 1;
+        // The budget is for the whole frame, the swap included (as `perf` records it).
+        const total = p.work + p.swap;
+        if (total > budget) p.over += 1;
+        p.worst = @max(p.worst, total);
+        if (p.trace) {
+            const st = p.stages;
+            log.info("work: {d:.2} | {d:.2} {d:.2} {d:.2} {d:.2} {d:.2} {d:.2} | swap {d:.2} | passes {d} | instances {d} | ready {d:.2} | cpu{d}", .{
+                ms(total), ms(st[0]), ms(st[1]), ms(st[2]), ms(st[3]), ms(st[4]), ms(st[5]), ms(p.swap), p.passes, p.instances, ms(p.ready), p.cpu,
+            });
+        }
         if (more) return;
-        if (p.frames > 1) log.info("animation: {d} frames, {d} late", .{ p.frames, p.late });
+        if (p.frames > 1) log.info("animation: {d} frames, {d} late, {d} over budget (worst {d:.1} ms)", .{ p.frames, p.late, p.over, ms(p.worst) });
         p.frames = 0;
         p.late = 0;
+        p.over = 0;
+        p.worst = 0;
+    }
+
+    /// `debug.tempo.cores` = "a-b" keeps the frame thread on cores a to b, to measure one kind of
+    /// core at a time (on a Nothing Phone (2a): 0-5 slow, 6-7 fast). For measuring only: where a
+    /// thread runs is the scheduler's choice.
+    fn pin() void {
+        var buf: [92]u8 = undefined;
+        const n = c.__system_property_get("debug.tempo.cores", &buf);
+        if (n <= 0) return;
+        const text = buf[0..@intCast(n)];
+        const dash = std.mem.indexOfScalar(u8, text, '-') orelse return;
+        const lo = std.fmt.parseInt(u6, text[0..dash], 10) catch return;
+        const hi = std.fmt.parseInt(u6, text[dash + 1 ..], 10) catch return;
+        if (lo > hi) return;
+        var set: std.os.linux.cpu_set_t = @splat(0);
+        for (lo..@as(usize, hi) + 1) |k| set[0] |= @as(usize, 1) << @intCast(k);
+        std.os.linux.sched_setaffinity(0, &set) catch |e| {
+            log.warn("pacing: can't keep to cores {s}: {t}", .{ text, e });
+            return;
+        };
+        log.warn("pacing: frame thread kept to cores {s} (debug.tempo.cores)", .{text});
     }
 
     fn ms(ns: u64) f64 {

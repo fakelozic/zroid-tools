@@ -940,12 +940,19 @@ pub const Gpu = struct {
     /// Offscreen passes last frame (blur source draws plus Kawase steps).
     blur_passes: u32 = 0,
 
-    /// GPU time per frame, through EXT_disjoint_timer_query when the driver has it.
+    /// When each frame was ready (EGL_ANDROID_get_frame_timestamps); preferred over the timer.
+    stamps: ?Stamps = null,
+    /// Frames whose ready time arrived at the start of this frame's render, oldest first.
+    done: [Stamps.depth]Stamps.Done = undefined,
+    done_len: usize = 0,
+    /// GPU time per frame, through EXT_disjoint_timer_query when the driver has it and there
+    /// are no frame timestamps.
     timer: bool = false,
     query: [queries]c.GLuint = @splat(0),
     query_used: [queries]bool = @splat(false),
     query_next: usize = 0,
-    /// The last GPU time read back, in nanoseconds (0 until one arrives).
+    /// The last GPU time read back, in nanoseconds (0 until one arrives): from `stamps`, when the
+    /// GPU finished the frame counted from the frame's start; from the timer, the GPU's own time.
     gpu_ns: u64 = 0,
     gpu_fresh: bool = false,
     draw_calls: u32 = 0,
@@ -968,6 +975,7 @@ pub const Gpu = struct {
         if (g.surface == null) return error.Surface;
         if (c.eglMakeCurrent(g.display, g.surface, g.surface, g.context) == 0) return error.MakeCurrent;
         _ = c.eglSwapInterval(g.display, 1);
+        g.stamps = Stamps.init(g.display, g.surface);
         if (g.prog == 0) try g.build();
         var w: c.EGLint = 0;
         var h: c.EGLint = 0;
@@ -983,6 +991,7 @@ pub const Gpu = struct {
         _ = c.eglMakeCurrent(g.display, null, null, null);
         _ = c.eglDestroySurface(g.display, g.surface);
         g.surface = null;
+        g.stamps = null;
     }
 
     /// Full teardown on activity destroy: releases GL objects, FBOs, EGL context, and display.
@@ -1416,7 +1425,7 @@ pub const Gpu = struct {
         const t0 = log.now();
         g.readTimer();
         const t1 = log.now();
-        const timing = g.timer and !g.query_used[g.query_next];
+        const timing = g.timer and g.stamps == null and !g.query_used[g.query_next];
         if (timing) c.glBeginQuery(TIME_ELAPSED, g.query[g.query_next]);
 
         const w_i: i32 = @intFromFloat(g.width);
@@ -1571,14 +1580,27 @@ pub const Gpu = struct {
         }
     }
 
-    pub fn present(g: *Gpu) void {
+    /// Shows the frame. `began`: when the frame's work began, for its ready time.
+    pub fn present(g: *Gpu, began: u64) void {
         const t = log.now();
+        if (g.stamps) |*st| st.next(g.display, g.surface, began);
         _ = c.eglSwapBuffers(g.display, g.surface);
-        g.t_sum[4] += log.now() - t;
+        const end = log.now();
+        g.t_sum[4] += end - t;
+        if (g.stamps) |*st| st.cost(end - began);
     }
 
     /// Collects finished GPU timings (a few frames behind, never waiting).
     fn readTimer(g: *Gpu) void {
+        g.done_len = 0;
+        if (g.stamps) |*st| {
+            g.done_len = st.collect(g.display, g.surface, &g.done);
+            if (g.done_len > 0) {
+                g.gpu_ns = g.done[g.done_len - 1].ready_ns;
+                g.gpu_fresh = true;
+            }
+            return;
+        }
         if (!g.timer) return;
         var disjoint: c.GLint = 0;
         c.glGetIntegerv(GPU_DISJOINT, &disjoint);
@@ -1654,3 +1676,79 @@ fn program(vs_src: [*:0]const u8, fs_src: [*:0]const u8) !c.GLuint {
     c.glDeleteShader(fs);
     return p;
 }
+
+/// When the GPU finished each frame, from Android's frame timestamps
+/// (EGL_ANDROID_get_frame_timestamps), counted from the frame's start: the time until the frame's
+/// pixels were ready, CPU submission and GPU work together. It bounds the GPU's own time from
+/// above. Preferred over GL timer queries: on a Mali-G610 nearly every query comes back flagged
+/// disjoint (the GPU's clock changes), so their results can't be used, and the frame timestamps
+/// mean the same thing on every Android GPU.
+const Stamps = struct {
+    get_id: *const fn (c.EGLDisplay, c.EGLSurface, *c.EGLuint64KHR) callconv(.c) c.EGLBoolean,
+    get_times: *const fn (c.EGLDisplay, c.EGLSurface, c.EGLuint64KHR, c.EGLint, [*]const c.EGLint, [*]c.EGLnsecsANDROID) callconv(.c) c.EGLBoolean,
+    frames: [depth]Frame = @splat(.{}),
+    head: usize = 0,
+
+    const depth = 8;
+    const Frame = struct { id: u64 = 0, start: u64 = 0, cpu_ns: u64 = 0, live: bool = false };
+    /// A frame whose GPU work finished: it began at `start`, its thread worked `cpu_ns` (callback
+    /// to the end of the swap), and it was finished drawing `ready_ns` after `start`.
+    pub const Done = struct { start: u64, cpu_ns: u64, ready_ns: u64 };
+    const pending: c.EGLnsecsANDROID = -2;
+
+    fn init(display: c.EGLDisplay, surface: c.EGLSurface) ?Stamps {
+        const ext: [*:0]const u8 = c.eglQueryString(display, c.EGL_EXTENSIONS) orelse return null;
+        if (std.mem.indexOf(u8, std.mem.span(ext), "EGL_ANDROID_get_frame_timestamps") == null) return none();
+        const id_fn = c.eglGetProcAddress("eglGetNextFrameIdANDROID") orelse return none();
+        const times_fn = c.eglGetProcAddress("eglGetFrameTimestampsANDROID") orelse return none();
+        const supported_fn = c.eglGetProcAddress("eglGetFrameTimestampSupportedANDROID") orelse return none();
+        const supported: *const fn (c.EGLDisplay, c.EGLSurface, c.EGLint) callconv(.c) c.EGLBoolean = @ptrCast(supported_fn);
+        if (c.eglSurfaceAttrib(display, surface, c.EGL_TIMESTAMPS_ANDROID, c.EGL_TRUE) == 0) return none();
+        if (supported(display, surface, c.EGL_RENDERING_COMPLETE_TIME_ANDROID) == 0) return none();
+        log.info("gpu: frame times from EGL frame timestamps (when each frame was ready)", .{});
+        return .{ .get_id = @ptrCast(id_fn), .get_times = @ptrCast(times_fn) };
+    }
+
+    fn none() ?Stamps {
+        log.info("gpu: no EGL frame timestamps", .{});
+        return null;
+    }
+
+    /// Before a swap: the frame about to be shown began at `start`.
+    fn next(st: *Stamps, display: c.EGLDisplay, surface: c.EGLSurface, start: u64) void {
+        var id: c.EGLuint64KHR = 0;
+        if (st.get_id(display, surface, &id) == 0) return;
+        st.frames[st.head] = .{ .id = id, .start = start, .live = true };
+        st.head = (st.head + 1) % st.frames.len;
+    }
+
+    /// After the swap: the frame just shown cost its thread `ns`.
+    fn cost(st: *Stamps, ns: u64) void {
+        const last = &st.frames[(st.head + st.frames.len - 1) % st.frames.len];
+        if (last.live) last.cpu_ns = ns;
+    }
+
+    /// The frames whose GPU work has finished since the last call, oldest first, into `out`.
+    fn collect(st: *Stamps, display: c.EGLDisplay, surface: c.EGLSurface, out: *[depth]Done) usize {
+        const names = [_]c.EGLint{c.EGL_RENDERING_COMPLETE_TIME_ANDROID};
+        var n: usize = 0;
+        // Oldest first, so the newest finished frame is the one kept.
+        for (0..st.frames.len) |k| {
+            const f = &st.frames[(st.head + k) % st.frames.len];
+            if (!f.live) continue;
+            var done: [1]c.EGLnsecsANDROID = .{0};
+            if (st.get_times(display, surface, f.id, 1, &names, &done) == 0) {
+                f.live = false; // too old for the queue's history
+                continue;
+            }
+            if (done[0] == pending) continue;
+            f.live = false;
+            if (done[0] <= 0) continue;
+            const at: u64 = @intCast(done[0]);
+            if (at <= f.start) continue;
+            out[n] = .{ .start = f.start, .cpu_ns = f.cpu_ns, .ready_ns = at - f.start };
+            n += 1;
+        }
+        return n;
+    }
+};

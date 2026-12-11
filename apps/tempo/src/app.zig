@@ -19,6 +19,7 @@ const notify = @import("notify.zig");
 const haptics_mod = @import("haptics.zig");
 const Pacing = @import("pacing.zig").Pacing;
 const vsync_mod = @import("vsync.zig");
+const Hint = @import("hint.zig").Hint;
 
 const id_events = 1;
 const id_input = 2;
@@ -53,6 +54,10 @@ const App = struct {
     env: ?jni.Env = null,
     /// Vibrations, made on a thread of their own (haptics.zig).
     haptics: haptics_mod.Worker = .{},
+    /// The frame deadline, told to Android (hint.zig).
+    hint: Hint = .{},
+    /// The last frame asked for another (something is moving).
+    animating: bool = false,
     pointer: i32 = -1,
     keep_on: bool = false,
     bars_light: ?bool = null,
@@ -256,6 +261,7 @@ const App = struct {
         const wall = wallMs();
         switch (kind) {
             c.AMOTION_EVENT_ACTION_DOWN => {
+                if (!self.animating) self.hint.workComing();
                 self.pointer = c.AMotionEvent_getPointerId(e, 0);
                 self.ui.down(c.AMotionEvent_getX(e, 0), c.AMotionEvent_getY(e, 0), t);
             },
@@ -382,12 +388,17 @@ const App = struct {
         const sum0 = self.gpu.t_sum;
         const scr0 = self.gpu.t_scr;
         self.gpu.render(&self.batch, self.ui.pal.bg, fade);
-        const cpu_ns = log.now() - start;
+        const swap_start = log.now();
         self.thread_ns_sum += log.threadCpu() - cpu_start;
         self.build_ns_sum += built - start;
-        self.submit_ns_sum += cpu_ns - (built - start);
-        const swap_start = log.now();
-        self.gpu.present();
+        self.submit_ns_sum += swap_start - built;
+        self.gpu.present(start);
+        // The frame's cost: everything the frame thread did for it, the swap included (handing
+        // the buffer over is CPU work too). This is what the 6 ms budget is about.
+        const frame_ns = log.now() - start;
+        // Frames whose GPU work finished since the last frame (EGL frame timestamps).
+        for (self.gpu.done[0..self.gpu.done_len]) |r| self.hint.ready(r.start, r.cpu_ns, r.ready_ns);
+        self.hint.frame(frame_ns, self.gpu.stamps != null);
         if (self.pacing.on) {
             const p = &self.pacing;
             const done = log.now();
@@ -396,6 +407,9 @@ const App = struct {
             p.swap = done - swap_start;
             p.done = done -| vsync;
             p.thread = log.threadCpu() - cpu_start;
+            p.passes = self.gpu.blur_passes;
+            p.ready = if (self.gpu.done_len > 0) self.gpu.done[self.gpu.done_len - 1].ready_ns else 0;
+            p.instances = self.batch.len;
         }
 
         const allocs = @atomicLoad(u64, &self.counting.count, .monotonic) - allocs_before;
@@ -403,7 +417,8 @@ const App = struct {
         self.perf.draw_calls = self.gpu.draw_calls;
         const gpu_ns: ?u64 = if (self.gpu.gpu_fresh) self.gpu.gpu_ns else null;
         self.gpu.gpu_fresh = false;
-        self.perf.record(vsync, cpu_ns, gpu_ns, self.batch.len);
+        self.perf.gpu_done = self.gpu.stamps != null;
+        self.perf.record(vsync, frame_ns, gpu_ns, self.batch.len);
         if (self.first_frame) {
             self.first_frame = false;
             log.info("app: first frame at {d:.0} ms ({d} instances, {d} passes)", .{ log.ms(self.glue.created_at, log.now()), self.batch.len, self.gpu.draw_calls });
@@ -427,6 +442,7 @@ const App = struct {
         // debug.tempo.spin redraws every vsync, to measure a still screen's steady cost.
         const more = moving or start < self.ime_poll_until or gpu_mod.spin;
         self.pacing.drew(more);
+        self.animating = more;
         if (more) self.requestFrame();
     }
 
@@ -435,10 +451,10 @@ const App = struct {
         const cpu = self.perf.stats(false, perf_mod.ring);
         const gpu_s = self.perf.stats(true, perf_mod.ring);
         const now = log.now();
-        log.info("perf ({s}): {d} frames total, {d} in last window; CPU build+submit median {d:.3} ms p95 {d:.3} ms; GPU median {d:.3} ms p95 {d:.3} ms (n={d}); {d} passes, {d} instances; {d} heap allocs inside frames; {d} GL errors", .{
-            why,                    self.perf.frames, self.perf.window_frames, cpu.median / 1000,    cpu.p95 / 1000,
-            gpu_s.median / 1000,    gpu_s.p95 / 1000, gpu_s.n,                 self.perf.draw_calls, self.perf.instances,
-            self.perf.frame_allocs, self.gl_errors,
+        log.info("perf ({s}): {d} frames total, {d} in last window; CPU per frame (swap included) median {d:.3} ms p95 {d:.3} ms; {s} median {d:.3} ms p95 {d:.3} ms (n={d}); {d} passes, {d} instances; {d} heap allocs inside frames; {d} GL errors", .{
+            why,                                                            self.perf.frames,       self.perf.window_frames, cpu.median / 1000, cpu.p95 / 1000,
+            if (self.perf.gpu_done) "ready (start to GPU done)" else "GPU", gpu_s.median / 1000,    gpu_s.p95 / 1000,        gpu_s.n,           self.perf.draw_calls,
+            self.perf.instances,                                            self.perf.frame_allocs, self.gl_errors,
         });
         const wf: f64 = @floatFromInt(@max(self.perf.window_frames, 1));
         log.info("perf: CPU mean per frame: tick + build {d:.3} ms, GL submit {d:.3} ms (wall); thread CPU time {d:.3} ms", .{
@@ -564,6 +580,8 @@ pub fn run(glue: *main.Glue) void {
     self.haptics.start(glue.activity.*.vm, glue.activity.*.clazz);
     defer self.haptics.stop();
     self.pacing = .init();
+    self.hint = .init(perf_mod.budget_ns);
+    defer self.hint.deinit();
     _ = c.ALooper_addFd(looper, glue.bell.fd, id_events, c.ALOOPER_EVENT_INPUT, null, null);
 
     while (!self.quit) {

@@ -25,6 +25,8 @@
         android:enableOnBackInvokedCallback="false"
         android:extractNativeLibs="false"
         android:theme="@android:style/Theme.Black.NoTitleBar">
+        <!-- Lets `adb shell simpleperf` sample Tempo (frame-time work); nothing else can. -->
+        <profileable android:shell="true" />
         <activity
             android:name="android.app.NativeActivity"
             android:exported="true"

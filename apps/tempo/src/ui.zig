@@ -1608,10 +1608,9 @@ pub const Ui = struct {
         u.addHit(.{ tx - u.d(24), cy - u.d(24), u.d(48), u.d(48) }, .theme, 0);
 
         // Perf chip: the worst CPU time of the frames in the last quarter second, and a dot
-        // that says whether they all made the display's budget (its real refresh rate, never
-        // an assumed 90 Hz). Latched four times a second: readable, and it does not change
-        // the blur under a full-screen scrim every frame.
-        const budget_us = 1e6 / @max(u.target_hz, 30);
+        // that says whether they all made the 6 ms budget (`perf.budget_us`). Latched four times
+        // a second: readable, and it does not change the blur under a full-screen scrim every frame.
+        const budget_us = perf_mod.budget_us;
         if (u.chip_at == 0 or now -| u.chip_at >= 250 * std.time.ns_per_ms) {
             u.chip_at = now;
             const n = @min(perf.len, @as(usize, @intFromFloat(@ceil(u.target_hz / 4))));
@@ -2576,15 +2575,16 @@ pub const Ui = struct {
         var b4: [32]u8 = undefined;
         _ = t.draw(b, .body_med, px + col_w * 2, rows_y - u.d(10), ink, if (gpu_s.n == 0) "n/a" else std.fmt.bufPrint(&b4, "{d:.2} ms", .{gpu_s.median / 1000}) catch "");
         var b5: [32]u8 = undefined;
-        _ = t.draw(b, .tiny, px + col_w * 2, rows_y + u.d(8), dim, if (gpu_s.n == 0) "GPU timer" else std.fmt.bufPrint(&b5, "GPU p95 {d:.2}", .{gpu_s.p95 / 1000}) catch "");
+        _ = t.draw(b, .tiny, px + col_w * 2, rows_y + u.d(8), dim, if (gpu_s.n == 0) "GPU timer" else std.fmt.bufPrint(&b5, "{s} p95 {d:.2}", .{ if (perf.gpu_done) "Ready" else "GPU", gpu_s.p95 / 1000 }) catch "");
 
-        // The last 90 frames: GPU time (or CPU without a timer) against the frame budget.
+        // The last 90 frames against the 6 ms budget: when each was ready (start to GPU done,
+        // from frame timestamps), or the GPU timer's time, or without either the CPU time.
         const gx = px;
         const gy = y + u.d(110);
         const gw = pw - u.d(36);
         const gh = u.d(70);
         b.rect(.{ gx, gy, gw, gh }, u.d(10), color.alpha(ink, 0.06), true);
-        const budget_us = 1e6 / @max(u.target_hz, 30);
+        const budget_us = perf_mod.budget_us;
         const scale_us = budget_us * 1.25;
         const bottom = gy + gh - u.d(6);
         const top_y = gy + u.d(8);
@@ -2604,7 +2604,7 @@ pub const Ui = struct {
             b.rect(.{ gx + @as(f32, @floatFromInt(i)) * bw + bw * 0.18, bottom - hh, bw * 0.64, hh }, bw * 0.3, if (v > budget_us) pal.danger else color.alpha(u.accent, 0.9), false);
         }
         var b6: [96]u8 = undefined;
-        const foot = std.fmt.bufPrint(&b6, "{s} \u{00B7} {d} draws \u{00B7} {d} inst \u{00B7} {d} allocs", .{ if (use_gpu) "GPU bars" else "CPU bars", perf.draw_calls, perf.instances, perf.frame_allocs }) catch "";
+        const foot = std.fmt.bufPrint(&b6, "{s} \u{00B7} {d} draws \u{00B7} {d} inst \u{00B7} {d} allocs", .{ if (!use_gpu) "CPU bars" else if (perf.gpu_done) "Ready bars" else "GPU bars", perf.draw_calls, perf.instances, perf.frame_allocs }) catch "";
         _ = t.drawFit(b, .tiny, px, y + ph - u.d(22), dim, foot, pw - u.d(36));
         b.opacity = 1;
         b.resetTransform();
