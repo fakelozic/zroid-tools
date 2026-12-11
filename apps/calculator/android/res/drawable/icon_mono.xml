@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Themed-icon silhouette: the four keys' signs. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path android:strokeColor="#FFFFFF" android:strokeWidth="3" android:strokeLineCap="round"
+        android:pathData="M38,43 h10 M43,38 v10 M60,43 h10 M39.5,61.5 l7,7 M46.5,61.5 l-7,7 M60,62.5 h10 M60,67.5 h10" />
+</vector>

@@ -17,6 +17,13 @@ licences. Each is listed here with where it lives in this repository.
 - **Noto Serif (SIL Open Font License 1.1):** `apps/tempo/src/fonts/NotoSerif-Italic.ttf`,
   licence in `apps/tempo/src/fonts/LICENSE-NotoSerif.txt`.
 
+## The kit (`shared/android/kit`)
+
+- **font-rs rasteriser (Apache License 2.0):** `shared/android/kit/raster.zig`, the same port as
+  Tempo's (above).
+- **Inter (SIL Open Font License 1.1):** `shared/android/kit/fonts/Inter-*.ttf` and
+  `InterDisplay-Light.ttf`, licence in `shared/android/kit/fonts/LICENSE-Inter.txt`.
+
 ## Apache License, Version 2.0
 
 

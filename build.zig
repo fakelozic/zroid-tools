@@ -15,4 +15,8 @@ pub fn build(b: *std.Build) void {
     const tests = b.step("test", "Run every app's host-side tests");
 
     _ = @import("apps/tempo/tempo.zig").add(b, &ndk, optimize, tests);
+    // Apps on the shared kit (shared/android/kit).
+    const app = @import("shared/android/app.zig");
+    app.kitTests(b, optimize, tests);
+    _ = app.add(b, &ndk, optimize, tests, .{ .name = "calculator" });
 }

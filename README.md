@@ -6,8 +6,9 @@ library (`NativeActivity`) drawn on the GPU, packed into an APK by one shell scr
 | App | What it is |
 | --- | --- |
 | [Tempo](apps/tempo) | a focus timer and task list, with reminders |
+| [Calculator](apps/calculator) | an everyday calculator, with history and three themes |
 
-A sound meter and a calculator are planned.
+A sound meter is planned.
 
 ## Layout
 
@@ -16,6 +17,8 @@ apps/<app>/            one app: src/, android/ (manifest, res, any Java), <app>.
 shared/android/        what every app uses
   ndk.zig              building a native Android library with Zig and the NDK
   apk.sh               packing and signing an app's APK
+  app.zig              the build for an app on the kit
+  kit/                 the kit: Tempo's engine for new apps (see kit/README.md)
 build.zig              the repo build: each app adds itself here
 ```
 
@@ -43,14 +46,16 @@ phone, so keep using one key per app.
 
 ## Adding an app
 
-1. Make `apps/<app>/` with `src/main.zig`, `android/AndroidManifest.xml` (package
-   `io.github.fakelozic.<app>`, `android.app.lib_name` = `<app>`) and `android/res/`.
-2. Write `apps/<app>/<app>.zig` with an `add` function, as [Tempo's](apps/tempo/tempo.zig) does:
-   it builds `lib<app>.so` with `Ndk.nativeLibrary` and adds its PC tests.
-3. Call it from `build.zig`.
+On the kit (shared/android/kit), as the calculator is:
 
-Code that a second app needs from Tempo (JNI helpers, logcat logging, notifications) moves to
-`shared/android/` when that app arrives.
+1. Make `apps/<app>/` with `src/main.zig` (export `ANativeActivity_onCreate`, see
+   [kit/README.md](shared/android/kit/README.md)), `src/app.zig` (the `App`), `src/pure_tests.zig`
+   (the tests that run on the PC), `android/AndroidManifest.xml` (package
+   `io.github.fakelozic.<app>`, `android.app.lib_name` = `<app>`) and `android/res/`.
+2. Add `_ = app.add(b, &ndk, optimize, tests, .{ .name = "<app>" });` to `build.zig`.
+
+Tempo still has its own copy of the engine (it has glass, a database and notifications the kit
+doesn't); it moves onto the kit later.
 
 ## Licence
 
