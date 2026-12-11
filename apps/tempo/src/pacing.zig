@@ -6,6 +6,9 @@
 //!         clear 0.6, backdrop 0.1, draws 0.2), swap 2.3, done +8.8 ms; cpu time 6.8 ms on cpu2
 //!   animation: 122 frames, 1 late
 //!
+//! `debug.tempo.late 2` also logs every frame's vsync and the time its animations were sampled at
+//! (`frame: <vsync ns> <sample ns>`), to check that animation time advances evenly.
+//!
 //! A miss is a frame whose callback came 1.5 vsyncs or more after the previous frame's, when the
 //! previous frame had asked for it (an animation was running). A frame asked for later by a touch
 //! just had nothing to draw in between, and isn't counted.
@@ -23,6 +26,8 @@ const log = @import("log.zig");
 
 pub const Pacing = struct {
     on: bool = false,
+    /// Every frame's times too.
+    trace: bool = false,
     /// The previous frame asked for the next one.
     chained: bool = false,
     /// The previous frame, each time from its vsync or as a duration (ns).
@@ -40,9 +45,11 @@ pub const Pacing = struct {
     /// Reads `debug.tempo.late`.
     pub fn init() Pacing {
         var buf: [92]u8 = undefined;
-        const on = c.__system_property_get("debug.tempo.late", &buf) > 0 and buf[0] == '1';
-        if (on) log.info("pacing: logging late frames (debug.tempo.late)", .{});
-        return .{ .on = on };
+        const n = c.__system_property_get("debug.tempo.late", &buf);
+        const on = n > 0 and (buf[0] == '1' or buf[0] == '2');
+        const trace = n > 0 and buf[0] == '2';
+        if (on) log.info("pacing: logging late frames{s} (debug.tempo.late)", .{if (trace) " and every frame's times" else ""});
+        return .{ .on = on, .trace = trace };
     }
 
     /// At a frame callback: `gap` is the time since the previous frame's vsync.
@@ -57,6 +64,11 @@ pub const Pacing = struct {
             ms(s[3]), ms(s[4]),       ms(s[5]),   ms(p.swap), ms(p.done), ms(p.thread),
             p.cpu,
         });
+    }
+
+    /// The times a frame was made for: its vsync, and the time its animations show.
+    pub fn sampled(p: *const Pacing, vsync: u64, at: u64) void {
+        if (p.trace) log.info("frame: {d} {d}", .{ vsync, at });
     }
 
     /// After a frame was handed over. `more`: it asked for another.

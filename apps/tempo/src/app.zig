@@ -18,6 +18,7 @@ const db_mod = @import("db.zig");
 const notify = @import("notify.zig");
 const haptics_mod = @import("haptics.zig");
 const Pacing = @import("pacing.zig").Pacing;
+const vsync_mod = @import("vsync.zig");
 
 const id_events = 1;
 const id_input = 2;
@@ -42,7 +43,12 @@ const App = struct {
     frame_pending: bool = false,
     want_frame: bool = false,
     /// The display's frame interval, for predicting when a frame reaches the glass.
+    /// The display's refresh period, from Android's refresh-rate callback (or, until that comes,
+    /// from the fastest mode the display has).
     period_ns: u64 = 11_111_111,
+    period_from_display: bool = false,
+    /// Frame timelines (Android 13+), for the time each frame should show (vsync.zig).
+    timelines: ?vsync_mod.Timelines = null,
     last_vsync: u64 = 0,
     env: ?jni.Env = null,
     /// Vibrations, made on a thread of their own (haptics.zig).
@@ -76,7 +82,7 @@ const App = struct {
         self.want_frame = true;
         if (self.frame_pending or !self.visible()) return;
         if (self.choreographer) |ch| {
-            c.AChoreographer_postFrameCallback64(ch, onFrame, self);
+            if (self.timelines) |t| t.post(ch, onVsync, self) else c.AChoreographer_postFrameCallback64(ch, onFrame, self);
             self.frame_pending = true;
         }
     }
@@ -99,7 +105,7 @@ const App = struct {
                 const hz = self.glue.max_hz;
                 if (hz >= 30) {
                     _ = c.ANativeWindow_setFrameRate(window, hz, c.ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT);
-                    self.period_ns = @intFromFloat(1e9 / @as(f64, hz));
+                    if (!self.period_from_display) self.period_ns = @intFromFloat(1e9 / @as(f64, hz));
                     self.ui.target_hz = hz;
                 } else {
                     _ = c.ANativeWindow_setFrameRate(window, 0.0, c.ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT);
@@ -120,7 +126,10 @@ const App = struct {
             },
             .window_redraw => {
                 self.layout();
-                if (self.gpu.ready()) self.frame(log.now());
+                if (self.gpu.ready()) {
+                    const now = log.now();
+                    self.frame(now, now + self.period_ns);
+                }
             },
             .insets_changed => {
                 self.readIme();
@@ -319,31 +328,46 @@ const App = struct {
         }
     }
 
+    /// Android 12: the frame's vsync only; it should show one refresh later.
     fn onFrame(frame_ns: i64, data: ?*anyopaque) callconv(.c) void {
         const self: *App = @ptrCast(@alignCast(data.?));
+        const vsync: u64 = @intCast(@max(frame_ns, 0));
+        self.arrive(vsync, vsync + self.period_ns);
+    }
+
+    /// Android 13 and later: the frame's vsync and when Android expects it on screen.
+    fn onVsync(data: ?*const vsync_mod.Data, user: ?*anyopaque) callconv(.c) void {
+        const self: *App = @ptrCast(@alignCast(user.?));
+        const t = self.timelines.?.times(data);
+        self.arrive(t.vsync, t.present);
+    }
+
+    fn arrive(self: *App, vsync: u64, present: u64) void {
         self.frame_pending = false;
-        const vsync: u64 = @intCast(frame_ns);
         const now = log.now();
-        if (self.last_vsync != 0) {
-            const gap = vsync -| self.last_vsync;
-            self.pacing.arrived(gap, self.period_ns);
-            // Learn actual display period across 60 / 90 / 120 / 144 / 240 Hz displays.
-            if (gap > 3 * std.time.ns_per_ms and gap < 25 * std.time.ns_per_ms)
-                self.period_ns = (self.period_ns * 7 + gap) / 8;
-        }
+        if (self.last_vsync != 0) self.pacing.arrived(vsync -| self.last_vsync, self.period_ns);
         self.last_vsync = vsync;
         if (!self.visible()) return;
         self.pacing.callback = now -| vsync;
-        self.frame(vsync);
+        self.frame(vsync, present);
     }
 
-    /// Builds and draws one frame for the vsync at `vsync`.
-    fn frame(self: *App, vsync: u64) void {
+    /// The display's refresh rate, now and whenever it changes (also called once on registering).
+    fn onRefreshRate(period_ns: i64, data: ?*anyopaque) callconv(.c) void {
+        const self: *App = @ptrCast(@alignCast(data.?));
+        if (period_ns <= 0) return;
+        self.period_ns = @intCast(period_ns);
+        self.period_from_display = true;
+        log.info("app: display refresh {d:.2} Hz", .{1e9 / @as(f64, @floatFromInt(period_ns))});
+    }
+
+    /// Builds and draws one frame for the vsync at `vsync`, its animations as at `present`.
+    fn frame(self: *App, vsync: u64, present: u64) void {
         self.want_frame = false;
         const start = log.now();
         const cpu_start = log.threadCpu();
         const allocs_before = @atomicLoad(u64, &self.counting.count, .monotonic);
-        const present = vsync + self.period_ns;
+        self.pacing.sampled(vsync, present);
         const wall = wallMs();
         if (start < self.ime_poll_until) {
             self.readIme();
@@ -530,6 +554,10 @@ pub fn run(glue: *main.Glue) void {
     self.load();
     self.ui.st.rollDay(ui_mod.dayKey(now_wall));
     self.choreographer = c.AChoreographer_getInstance();
+    self.timelines = vsync_mod.Timelines.load();
+    log.info("app: animation time from {s}", .{if (self.timelines != null) "frame timelines (expected presentation time)" else "vsync + refresh period"});
+    if (self.choreographer) |ch| c.AChoreographer_registerRefreshRateCallback(ch, App.onRefreshRate, self);
+    defer if (self.choreographer) |ch| c.AChoreographer_unregisterRefreshRateCallback(ch, App.onRefreshRate, self);
     self.env = jni.attach(glue.activity.*.vm) catch null;
     defer if (self.env != null) jni.detach(glue.activity.*.vm);
     if (self.env) |env| notify.channels(env, glue.activity.*.clazz);

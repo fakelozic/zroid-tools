@@ -8,7 +8,7 @@ guard() {
     { echo "scroll: Tempo is not in the foreground; stopping" >&2; exit 1; }
 }
 # Needs Tempo's late-frame log (src/pacing.zig); switching it on restarts Tempo.
-if [[ $(adb shell getprop debug.tempo.late | tr -d '\r') != 1 ]]; then
+if [[ ! $(adb shell getprop debug.tempo.late | tr -d '\r') =~ ^[12]$ ]]; then
   adb shell setprop debug.tempo.late 1
   adb shell am force-stop io.github.fakelozic.tempo
   adb shell am start -W -n io.github.fakelozic.tempo/android.app.NativeActivity >/dev/null

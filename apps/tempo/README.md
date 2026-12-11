@@ -87,6 +87,7 @@ positions are for a 1080×2400 screen.
 | `scripts/steady.sh` | holds the top refresh rate and compares SurfaceFlinger's view of the shown frames with Tempo's |
 | `scripts/scroll.sh` | flings the task list and counts late frames, both Tempo's and on screen |
 | `scripts/tabs.sh` | switches between the two tabs and counts late frames |
+| `scripts/smooth.py` | from a log with `debug.tempo.late 2`: how evenly animation time advanced against the screen's |
 
 `scroll.sh` and `tabs.sh` use the late-frame log (`adb shell setprop debug.tempo.late 1`, then
 restart Tempo; they do this themselves). Each late frame is logged with what the frame before it
@@ -113,6 +114,7 @@ spent its time on; `src/pacing.zig` explains how to read it.
 | `src/state.zig`, `src/db.zig` | what Tempo remembers, saved in SQLite |
 | `src/perf.zig` | per-frame CPU and GPU timing |
 | `src/pacing.zig` | the opt-in log of late frames and why they were late (`debug.tempo.late`) |
+| `src/vsync.zig` | the time each frame's animations show: when Android expects the frame on screen |
 | `src/haptics.zig` | vibrations, on a thread of their own so they never hold up a frame |
 | `src/sync.zig`, `src/log.zig` | a small futex mutex, and logging to logcat |
 | `src/pure_tests.zig` | the tests that run on the PC |
