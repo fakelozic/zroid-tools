@@ -3,6 +3,7 @@
 //! worked out per pixel (circles and rounded boxes with soft edges).
 
 const std = @import("std");
+const low_light = @import("low_light.zig");
 const c = @import("c");
 const log = @import("log.zig");
 
@@ -284,10 +285,10 @@ pub const Gpu = struct {
 
     /// Measures the live frame's brightness (center-weighted and optional tapped spot) and
     /// daylight-referenced neutral-weighted linear RGB by drawing it small (64×48) off screen.
-    pub fn measure(self: *Gpu, degrees: i32, mirror: bool, spot: ?[2]f32, wb_shift: [2]f32) ?Measure {
+    pub fn measure(self: *Gpu, degrees: i32, mirror: bool, spot: ?[2]f32, wb_shift: [2]f32, motion: ?*low_light.Motion) ?Measure {
         if (self.frame == null or self.surface == null) return null;
-        const mw = 64;
-        const mh = 48;
+        const mw = low_light.width;
+        const mh = low_light.height;
         if (self.meter_fbo == 0) {
             c.glGenTextures(1, &self.meter_texture);
             c.glBindTexture(c.GL_TEXTURE_2D, self.meter_texture);
@@ -308,6 +309,7 @@ pub const Gpu = struct {
         self.height = h;
         var px: [mw * mh * 4]u8 = undefined;
         c.glReadPixels(0, 0, mw, mh, c.GL_RGBA, c.GL_UNSIGNED_BYTE, &px);
+        if (motion) |m| m.observe(&px, log.now());
         var sum: f32 = 0;
         var weights: f32 = 0;
         var spot_sum: f32 = 0;

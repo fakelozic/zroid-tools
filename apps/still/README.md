@@ -16,7 +16,11 @@ own until zui has an Android layer.
   changing RAW or opening the gallery also cancels the shot. Leaving the app resets the timer
   to off.
 - **No processing.** Noise reduction and edge sharpening are off for photos, and each photo is a
-  single exposure. JPEGs are saved at quality 95 to `DCIM/still`.
+  single exposure. JPEGs are saved at quality 98 to `DCIM/still`.
+- **Low light.** In Auto on the Phone (2a) rear camera, Still can halve high ISO and double
+  exposure time up to about 1/50 s when focus is confirmed and the scene has been steady
+  for at least 300 ms. The shutter never waits for this. Moving subjects can blur, so choose
+  a faster shutter for action. Manual controls, exposure lock and RAW bypass this adjustment.
 - **Focus.**
   - Tap to focus and set exposure there. Tap the ring again to go back to automatic.
   - Hold to lock focus and exposure (AE/AF lock).
@@ -68,6 +72,7 @@ To read the app's log: `adb logcat -s still`
 | `src/app.zig` | the app's thread: events, touch, drawing, the camera screen |
 | `src/layout.zig` | viewfinder, magnifier and touch geometry, including system bar and cutout insets |
 | `src/shutter.zig` | self-timer, cancellation and looper deadlines |
+| `src/low_light.zig` | Motion check and low-light exposure selection |
 | `src/camera.zig` | Camera2 (NDK): live picture, photos, RAW, controls |
 | `src/controls.zig` | the pro controls' stops, dials and buttons |
 | `src/focus.zig` | the focus ring and the manual focus dial |

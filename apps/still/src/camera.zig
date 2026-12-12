@@ -6,6 +6,7 @@
 //! exposure, using factory sensor colour calibration when the camera provides it.
 
 const std = @import("std");
+const low_light = @import("low_light.zig");
 const c = @import("c");
 const log = @import("log.zig");
 const store = @import("store.zig");
@@ -63,6 +64,13 @@ pub const Status = struct {
     focus_bits: u32 = 0,
     iso: i32 = 0,
     exposure_ns: i64 = 0,
+    /// ISO and shutter from the same converged, focused capture result.
+    alternative: u64 = 0,
+
+    pub fn alternativeExposure(self: *const Status) ?low_light.Exposure {
+        const e: low_light.Exposure = @bitCast(@atomicLoad(u64, &self.alternative, .acquire));
+        return if (e.iso == 0) null else e;
+    }
 
     pub fn focus(self: *const Status) f32 {
         return @bitCast(@atomicLoad(u32, &self.focus_bits, .monotonic));
@@ -161,6 +169,8 @@ pub const Camera = struct {
     /// It can focus (the front camera's focus is fixed).
     has_af: bool = true,
     has_ois: bool = true,
+    /// Zero on cameras without a tested single-exposure low-light profile.
+    analogue_limit: i32 = 0,
     has_awb_lock: bool = false,
     has_nr_off: bool = false,
     has_edge_off: bool = false,
@@ -280,6 +290,8 @@ pub const Camera = struct {
         errdefer self.close();
         if (self.manager == null) self.manager = c.ACameraManager_create();
         const id: [*:0]const u8 = if (self.front) "1" else "0";
+        self.analogue_limit = 0;
+        @atomicStore(u64, &self.status.alternative, 0, .release);
         self.readCharacteristics(id);
 
         try media(c.AImageReader_newWithUsage(preview_w, preview_h, c.AIMAGE_FORMAT_PRIVATE, c.AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 4, &self.preview));
@@ -510,7 +522,16 @@ pub const Camera = struct {
     /// Takes a photo, `turn` degrees clockwise being how the phone is held (0 upright). False if
     /// the camera isn't ready. It's the live picture's request (so focus and exposure are just
     /// as they look) sent to the photo output, with the phone's processing off.
-    pub fn shoot(self: *Camera, turn: i32) bool {
+    pub fn shoot(self: *Camera, turn: i32, alternative: ?low_light.Exposure) bool {
+        // If the device rejects the optional manual request, submit the normal
+        // one. submit returns false only before the camera has accepted a shot.
+        if (alternative) |e| {
+            if (self.submit(turn, e)) return true;
+        }
+        return self.submit(turn, null);
+    }
+
+    fn submit(self: *Camera, turn: i32, alternative: ?low_light.Exposure) bool {
         const session = self.session orelse return false;
         const shot = c.ACaptureRequest_copy(self.repeating orelse return false) orelse return false;
         defer c.ACaptureRequest_free(shot);
@@ -527,8 +548,13 @@ pub const Camera = struct {
         // Manual shots use CAPTURE_INTENT_MANUAL so long exposures aren't capped to preview
         // frame duration; auto shots keep CAPTURE_INTENT_PREVIEW so the JPEG tone curve matches
         // the live viewfinder.
-        switch (self.controls.exposure) {
+        const exposure: Exposure = if (alternative) |e|
+            .{ .manual = .{ .iso = @intCast(e.iso), .ns = e.ns } }
+        else
+            self.controls.exposure;
+        switch (exposure) {
             .manual => |m| {
+                if (alternative != null) setU8(shot, c.ACAMERA_CONTROL_AE_MODE, c.ACAMERA_CONTROL_AE_MODE_OFF) catch return false;
                 setU8(shot, c.ACAMERA_CONTROL_CAPTURE_INTENT, c.ACAMERA_CONTROL_CAPTURE_INTENT_MANUAL) catch {};
                 setI64(shot, c.ACAMERA_SENSOR_EXPOSURE_TIME, m.ns) catch return false;
                 setI32(shot, c.ACAMERA_SENSOR_SENSITIVITY, m.iso) catch return false;
@@ -701,6 +727,12 @@ pub const Camera = struct {
                 self.has_true_color = true;
             }
         }
+        // Calibrated on the stabilised rear sensor of the Phone (2a). Respect
+        // the physical gain limit reported by this camera, including on updates.
+        if (self.has_true_color and self.has_ois and !self.front and isNothing2a() and
+            hasU8(chars, c.ACAMERA_REQUEST_AVAILABLE_CAPABILITIES, c.ACAMERA_REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) and
+            c.ACameraMetadata_getConstEntry(chars, c.ACAMERA_SENSOR_MAX_ANALOG_SENSITIVITY, &entry) == c.ACAMERA_OK and entry.count > 0)
+            self.analogue_limit = entry.data.i32[0];
         true_color = self.has_true_color;
         log.info("camera {s}: {d}x{d} photos (active {d}x{d}), {d}°, AF {}, OIS {}, NR-off {}, Edge-off {}, TrueColor {}", .{
             id,                  self.photo_size[0], self.photo_size[1], self.active[2],  self.active[3],
@@ -945,18 +977,36 @@ fn onPreview(context: ?*anyopaque, reader: ?*c.AImageReader) callconv(.c) void {
 fn onFrameDone(context: ?*anyopaque, session: ?*c.ACameraCaptureSession, request: ?*c.ACaptureRequest, result: ?*const c.ACameraMetadata) callconv(.c) void {
     _ = session;
     _ = request;
-    const status = &self_of(context).status;
+    const self = self_of(context);
+    const status = &self.status;
     var entry: c.ACameraMetadata_const_entry = undefined;
-    if (c.ACameraMetadata_getConstEntry(result, c.ACAMERA_CONTROL_AF_STATE, &entry) == c.ACAMERA_OK and entry.count > 0)
-        @atomicStore(u8, &status.af_state, entry.data.u8[0], .monotonic);
-    if (c.ACameraMetadata_getConstEntry(result, c.ACAMERA_CONTROL_AE_STATE, &entry) == c.ACAMERA_OK and entry.count > 0)
+    var focused = false;
+    var converged = false;
+    if (c.ACameraMetadata_getConstEntry(result, c.ACAMERA_CONTROL_AF_STATE, &entry) == c.ACAMERA_OK and entry.count > 0) {
+        const af = entry.data.u8[0];
+        focused = af == c.ACAMERA_CONTROL_AF_STATE_PASSIVE_FOCUSED or af == c.ACAMERA_CONTROL_AF_STATE_FOCUSED_LOCKED;
+        @atomicStore(u8, &status.af_state, af, .monotonic);
+    }
+    if (c.ACameraMetadata_getConstEntry(result, c.ACAMERA_CONTROL_AE_STATE, &entry) == c.ACAMERA_OK and entry.count > 0) {
+        converged = entry.data.u8[0] == c.ACAMERA_CONTROL_AE_STATE_CONVERGED;
         @atomicStore(u8, &status.ae_state, entry.data.u8[0], .monotonic);
+    }
     if (c.ACameraMetadata_getConstEntry(result, c.ACAMERA_LENS_FOCUS_DISTANCE, &entry) == c.ACAMERA_OK and entry.count > 0)
         @atomicStore(u32, &status.focus_bits, @bitCast(entry.data.f[0]), .monotonic);
-    if (c.ACameraMetadata_getConstEntry(result, c.ACAMERA_SENSOR_SENSITIVITY, &entry) == c.ACAMERA_OK and entry.count > 0)
-        @atomicStore(i32, &status.iso, entry.data.i32[0], .monotonic);
-    if (c.ACameraMetadata_getConstEntry(result, c.ACAMERA_SENSOR_EXPOSURE_TIME, &entry) == c.ACAMERA_OK and entry.count > 0)
-        @atomicStore(i64, &status.exposure_ns, entry.data.i64[0], .monotonic);
+    var iso: i32 = 0;
+    var ns: i64 = 0;
+    if (c.ACameraMetadata_getConstEntry(result, c.ACAMERA_SENSOR_SENSITIVITY, &entry) == c.ACAMERA_OK and entry.count > 0) {
+        iso = entry.data.i32[0];
+        @atomicStore(i32, &status.iso, iso, .monotonic);
+    }
+    if (c.ACameraMetadata_getConstEntry(result, c.ACAMERA_SENSOR_EXPOSURE_TIME, &entry) == c.ACAMERA_OK and entry.count > 0) {
+        ns = entry.data.i64[0];
+        @atomicStore(i64, &status.exposure_ns, ns, .monotonic);
+    }
+    if (self.analogue_limit > 0) {
+        const candidate: low_light.Exposure = if (focused and converged) low_light.choose(iso, ns, self.analogue_limit) else .{};
+        @atomicStore(u64, &status.alternative, @bitCast(candidate), .release);
+    }
 }
 
 fn onJpeg(context: ?*anyopaque, reader: ?*c.AImageReader) callconv(.c) void {

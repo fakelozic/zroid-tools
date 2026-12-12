@@ -3,6 +3,7 @@
 //! front and lets it go the moment it isn't.
 
 const std = @import("std");
+const low_light = @import("low_light.zig");
 const c = @import("c");
 const main = @import("main.zig");
 const log = @import("log.zig");
@@ -138,6 +139,7 @@ const App = struct {
     wb_frames: u32 = 0,
     /// Frames to skip metering after a control update so the camera pipeline settles first.
     meter_wait: u8 = 0,
+    motion: low_light.Motion = .{},
     frames_seen: u32 = 0,
     gallery: Gallery = .{},
     /// The gallery is easing or flinging something.
@@ -373,7 +375,9 @@ const App = struct {
             .{ self.auto_wb[0] / @max(self.camera.wb_d65[0], 0.1), self.auto_wb[1] / @max(self.camera.wb_d65[1], 0.1) }
         else
             .{ 1.0, 1.0 };
-        const m = self.gpu.measure(self.camera.orientation, self.camera.front, spot, wb_shift) orelse return;
+        const watch = self.autoCandidate() != null;
+        if (!watch) self.motion.reset();
+        const m = self.gpu.measure(self.camera.orientation, self.camera.front, spot, wb_shift, if (watch) &self.motion else null) orelse return;
         var changed = false;
 
         if (need_ae) {
@@ -459,6 +463,7 @@ const App = struct {
     /// Skips metering until frames made with the controls just sent come back: the HAL's
     /// request-to-result latency plus two, so a loop never corrects for a change twice.
     fn settle(self: *App) void {
+        self.motion.reset();
         self.meter_wait = self.camera.sync_latency + 2;
     }
 
@@ -499,11 +504,11 @@ const App = struct {
         // With ISO and shutter both set, exposure compensation has nothing to shift.
         if (control == .ev and self.iso != null and self.shutter_ns != null) return;
         self.open = control;
-        const s = self.camera.status;
+        const exposure = self.displayedExposure();
         const range = controls.bounds(control);
         const raw_pos: usize = switch (control) {
-            .iso => controls.nearestIso(self.iso orelse s.iso),
-            .shutter => controls.nearestShutter(self.shutter_ns orelse s.exposure_ns),
+            .iso => controls.nearestIso(exposure.iso),
+            .shutter => controls.nearestShutter(exposure.ns),
             .wb => self.balance orelse if (self.camera.hasTrueColor()) controls.nearestWb(self.camera.kelvinOf(self.auto_wb)) else controls.nearestWb(5000),
             .ev => controls.nearestEv(self.ev),
             .focus => 0,
@@ -545,11 +550,11 @@ const App = struct {
 
     /// The dial for `control` came to stop `i`.
     fn setStop(self: *App, control: Control, i: usize) void {
-        const s = self.camera.status;
-        // Going from automatic to half manual: the other half starts where the camera had it.
+        // Start the other dial at the exposure shown to the user.
         if (self.iso == null and self.shutter_ns == null) {
-            self.auto_iso = @max(s.iso, camera_mod.iso_range[0]);
-            self.auto_ns = @max(s.exposure_ns, camera_mod.exposure_range[0]);
+            const exposure = self.displayedExposure();
+            self.auto_iso = @max(exposure.iso, camera_mod.iso_range[0]);
+            self.auto_ns = @max(exposure.ns, camera_mod.exposure_range[0]);
         }
         switch (control) {
             .iso => self.iso = std.math.clamp(controls.isos[i], camera_mod.iso_range[0], camera_mod.iso_range[1]),
@@ -804,6 +809,7 @@ const App = struct {
     /// No pending shutter or focus gesture may survive a change of camera,
     /// preview surface or input queue, or a trip to the gallery.
     fn cancelInput(self: *App) void {
+        self.motion.reset();
         self.timer.cancel();
         self.timer_back = false;
         self.flash_until = 0;
@@ -864,9 +870,34 @@ const App = struct {
         }
     }
 
+    /// Keep user-set controls, exposure lock and RAW pairs exactly as requested.
+    fn autoCandidate(self: *const App) ?low_light.Exposure {
+        if (self.camera.analogue_limit == 0 or self.camera.raw_target != null or
+            self.manual or self.iso != null or self.shutter_ns != null or self.balance != null or
+            self.ev != 0 or self.camera.controls.lock or self.meter_wait != 0) return null;
+        const e = self.camera.status.alternativeExposure() orelse return null;
+        if (e.iso < camera_mod.iso_range[0] or e.iso > camera_mod.iso_range[1] or
+            e.ns < camera_mod.exposure_range[0] or e.ns > camera_mod.exposure_range[1]) return null;
+        return e;
+    }
+
+    fn plannedExposure(self: *const App) ?low_light.Exposure {
+        const e = self.autoCandidate() orelse return null;
+        return if (self.motion.steady(log.now())) e else null;
+    }
+
+    fn displayedExposure(self: *const App) struct { iso: i32, ns: i64 } {
+        if (self.plannedExposure()) |e| return .{ .iso = @intCast(e.iso), .ns = e.ns };
+        const s = &self.camera.status;
+        return .{
+            .iso = self.iso orelse (if (self.shutter_ns != null) self.auto_iso else @atomicLoad(i32, &s.iso, .monotonic)),
+            .ns = self.shutter_ns orelse (if (self.iso != null) self.auto_ns else @atomicLoad(i64, &s.exposure_ns, .monotonic)),
+        };
+    }
+
     fn shoot(self: *App, timed: bool) void {
         self.dirty = true;
-        if (!self.camera.shoot(self.turn)) return;
+        if (!self.camera.shoot(self.turn, self.plannedExposure())) return;
         // A timer shot should be free of vibration at the moment of exposure.
         if (!timed) self.feel(jni.Haptics.click);
         self.flash_until = log.now() + flash_ns;
@@ -1030,15 +1061,13 @@ const App = struct {
     /// The row of controls: each shows its value, yellow when set by hand.
     fn drawChips(self: *App) void {
         const l = self.layout;
-        const s = &self.camera.status;
         const both = self.iso != null and self.shutter_ns != null;
         const w = l.width / 5 - 6 * l.dp;
         var buf: [5][24]u8 = undefined;
-        const iso_now = self.iso orelse (if (self.shutter_ns != null) self.auto_iso else @atomicLoad(i32, &s.iso, .monotonic));
-        const ns_now = self.shutter_ns orelse (if (self.iso != null) self.auto_ns else @atomicLoad(i64, &s.exposure_ns, .monotonic));
+        const exposure = self.displayedExposure();
         const chips = [5]controls.Chip{
-            .{ .caption = "ISO", .value = std.fmt.bufPrint(&buf[0], "{d}", .{iso_now}) catch "", .manual = self.iso != null, .open = self.open == .iso },
-            .{ .caption = "SHUTTER", .value = controls.shutterLabel(&buf[1], @as(f64, @floatFromInt(@max(ns_now, 1))) / 1e9), .manual = self.shutter_ns != null, .open = self.open == .shutter },
+            .{ .caption = "ISO", .value = std.fmt.bufPrint(&buf[0], "{d}", .{exposure.iso}) catch "", .manual = self.iso != null, .open = self.open == .iso },
+            .{ .caption = "SHUTTER", .value = controls.shutterLabel(&buf[1], @as(f64, @floatFromInt(@max(exposure.ns, 1))) / 1e9), .manual = self.shutter_ns != null, .open = self.open == .shutter },
             .{ .caption = "FOCUS", .value = if (!self.camera.has_af) "FIXED" else if (self.manual) "MF" else "AF", .manual = self.manual, .open = self.open == .focus, .dim = !self.camera.has_af },
             .{ .caption = "WB", .value = if (self.balance) |b|
                 (if (self.camera.hasTrueColor()) std.fmt.bufPrint(&buf[3], "{d}K", .{controls.wbEntry(b).kelvin}) catch "" else controls.wbEntry(b).name)
