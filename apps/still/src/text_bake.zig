@@ -68,6 +68,12 @@ const gap = 1;
 
 /// Rasterises every letter of face 0 of `fonts` at `px` device pixels and packs them.
 pub fn bake(gpa: std.mem.Allocator, fonts: *const ztext.Fonts, px: f32) !Atlas {
+    return bakeSet(gpa, fonts, px, false);
+}
+
+/// The large countdown needs only ten glyphs. Avoid rasterising a complete
+/// oversized alphabet on the first timer shot.
+pub fn bakeSet(gpa: std.mem.Allocator, fonts: *const ztext.Fonts, px: f32, digits_only: bool) !Atlas {
     if (!(px >= 1 and px <= 512)) return error.BadSize;
     const face = fonts.get(0);
     // Big enough that nothing is evicted while the atlas is packed: a letter's box is under
@@ -76,11 +82,13 @@ pub fn bake(gpa: std.mem.Allocator, fonts: *const ztext.Fonts, px: f32) !Atlas {
     defer cache.deinit();
 
     // First the sizes, to lay the rows out.
-    var boxes: [count]ztext.cache.Glyph = undefined;
+    var boxes: [count]ztext.cache.Glyph = @splat(.{ .left = 0, .top = 0, .w = 0, .h = 0, .coverage = &.{} });
     var widest: u32 = 0;
     for (0..count) |i| {
-        const id = face.font.glyphIndex(codepoint(i));
-        boxes[i] = cache.get(0, face, px, id, 0) orelse .{ .left = 0, .top = 0, .w = 0, .h = 0, .coverage = &.{} };
+        const cp = codepoint(i);
+        if (digits_only and (cp < '0' or cp > '9')) continue;
+        const id = face.font.glyphIndex(cp);
+        boxes[i] = cache.get(0, face, px, id, 0) orelse continue;
         widest = @max(widest, boxes[i].w);
     }
     const width: u32 = @max(min_width, std.math.ceilPowerOfTwoAssert(u32, widest + 2 * gap));
@@ -211,4 +219,17 @@ test "index and codepoint are each other's inverse, and other letters are skippe
     for (0..count) |i| try std.testing.expectEqual(@as(?usize, i), index(codepoint(i)));
     try std.testing.expectEqual(@as(?usize, null), index('é'));
     try std.testing.expectEqual(@as(?usize, null), index(0x1F600));
+}
+
+test "the large countdown only bakes digits, even at high density" {
+    const fonts = try testFonts();
+    for ([_]f32{ 1, 1.875, 2.75, 4, 5.2 }) |density| {
+        var atlas = try bakeSet(std.testing.allocator, &fonts, 48 * density, true);
+        defer atlas.deinit(std.testing.allocator);
+        try std.testing.expect(atlas.pixels.len < 512 * 1024);
+        for (atlas.glyphs, 0..) |glyph, i| {
+            const cp = codepoint(i);
+            try std.testing.expectEqual(cp >= '0' and cp <= '9', glyph.w > 0);
+        }
+    }
 }

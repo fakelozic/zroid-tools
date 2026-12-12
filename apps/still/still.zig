@@ -22,11 +22,23 @@ pub fn add(b: *std.Build, ndk: *const Ndk, optimize: std.builtin.OptimizeMode, t
         .link_libc = true,
         .strip = optimize != .debug,
     });
-    module.addImport("c", ndk.translateC(b.path(dir ++ "src/c.h")));
+    // Share the kit's window insets query without pulling in its renderer.
+    const c = ndk.translateC(b.path(dir ++ "src/c.h"));
+    const kit_jni = b.createModule(.{
+        .root_source_file = b.path("shared/android/kit/jni.zig"),
+        .target = ndk.target,
+        .optimize = optimize,
+    });
+    kit_jni.addImport("c", c);
+    const options = b.addOptions();
+    options.addOption([]const u8, "name", "still");
+    kit_jni.addImport("kit_options", options.createModule());
+    module.addImport("kit_jni", kit_jni);
+    module.addImport("c", c);
     module.addImport("zui", zui);
     const lib = ndk.nativeLibrary("still", module, &libs);
 
-    // The pure parts (the DNG writer, the text bake) run on this PC.
+    // The pure parts (DNG, text, layout and shutter timing) run on this PC.
     const test_mod = b.createModule(.{
         .root_source_file = b.path(dir ++ "src/pure_tests.zig"),
         .target = b.graph.host,

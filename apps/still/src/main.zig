@@ -19,10 +19,20 @@ const sync = @import("zui").os.sync;
 pub const std_options: std.Options = .{ .logFn = log.stdLog };
 pub const panic = std.debug.FullPanic(log.panic);
 
+const Window = struct {
+    handle: *c.ANativeWindow,
+    insets: ?[2]i32,
+
+    fn of(activity: [*c]c.ANativeActivity, window: *c.ANativeWindow) Window {
+        return .{ .handle = window, .insets = @import("kit_jni").safeInsets(.{ .e = activity.*.env }, activity.*.clazz) };
+    }
+};
+
 pub const Event = union(enum) {
-    window_created: *c.ANativeWindow,
+    window_created: Window,
     window_destroyed,
-    window_redraw,
+    window_redraw: Window,
+    config_changed: f32,
     input_created: *c.AInputQueue,
     input_destroyed,
     /// With whether the camera may be used.
@@ -41,7 +51,7 @@ pub const Glue = struct {
     thread: ?std.Thread = null,
     /// The camera permission was asked for already, this time the app is open.
     asked: bool = false,
-    /// Screen pixels per density-independent pixel.
+    /// Initial screen pixels per density-independent pixel.
     density: f32 = 1,
     created_at: u64,
 
@@ -79,6 +89,7 @@ export fn ANativeActivity_onCreate(activity: [*c]c.ANativeActivity, saved: ?*any
     cb.*.onNativeWindowDestroyed = onWindowDestroyed;
     cb.*.onNativeWindowRedrawNeeded = onWindowRedraw;
     cb.*.onNativeWindowResized = onWindowRedraw;
+    cb.*.onConfigurationChanged = onConfigChanged;
     cb.*.onInputQueueCreated = onInputCreated;
     cb.*.onInputQueueDestroyed = onInputDestroyed;
 
@@ -132,7 +143,7 @@ fn onDestroy(activity: [*c]c.ANativeActivity) callconv(.c) void {
 }
 
 fn onWindowCreated(activity: [*c]c.ANativeActivity, window: ?*c.ANativeWindow) callconv(.c) void {
-    glueOf(activity).post(.{ .window_created = window.? }, true);
+    glueOf(activity).post(.{ .window_created = .of(activity, window.?) }, true);
 }
 
 fn onWindowDestroyed(activity: [*c]c.ANativeActivity, window: ?*c.ANativeWindow) callconv(.c) void {
@@ -141,8 +152,11 @@ fn onWindowDestroyed(activity: [*c]c.ANativeActivity, window: ?*c.ANativeWindow)
 }
 
 fn onWindowRedraw(activity: [*c]c.ANativeActivity, window: ?*c.ANativeWindow) callconv(.c) void {
-    _ = window;
-    glueOf(activity).post(.window_redraw, true);
+    glueOf(activity).post(.{ .window_redraw = .of(activity, window.?) }, true);
+}
+
+fn onConfigChanged(activity: [*c]c.ANativeActivity) callconv(.c) void {
+    glueOf(activity).post(.{ .config_changed = density(activity) }, false);
 }
 
 fn onInputCreated(activity: [*c]c.ANativeActivity, queue: ?*c.AInputQueue) callconv(.c) void {

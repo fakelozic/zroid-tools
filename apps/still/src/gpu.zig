@@ -8,16 +8,7 @@ const log = @import("log.zig");
 
 const TEXTURE_EXTERNAL = 0x8D65; // GL_TEXTURE_EXTERNAL_OES
 
-pub const Rect = struct {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-
-    pub fn contains(r: Rect, x: f32, y: f32) bool {
-        return x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h;
-    }
-};
+pub const Rect = @import("layout.zig").Rect;
 
 pub const Color = [4]f32;
 
@@ -104,12 +95,35 @@ pub const Gpu = struct {
         self.height = @floatFromInt(h);
     }
 
+    /// Android can resize an existing window. The EGL surface can still report
+    /// the previous buffer size until the next swap, so query the window.
+    pub fn resized(self: *Gpu, window: *c.ANativeWindow) bool {
+        if (!self.ready()) return false;
+        const w: f32 = @floatFromInt(c.ANativeWindow_getWidth(window));
+        const h: f32 = @floatFromInt(c.ANativeWindow_getHeight(window));
+        if (w <= 0 or h <= 0 or (self.width == w and self.height == h)) return false;
+        self.width = w;
+        self.height = h;
+        return true;
+    }
+
     /// The window is going away: stop drawing into it (EGL and the shaders stay).
     pub fn detach(self: *Gpu) void {
         if (self.surface == null) return;
         _ = c.eglMakeCurrent(self.display, null, null, self.context);
         _ = c.eglDestroySurface(self.display, self.surface);
         self.surface = null;
+    }
+
+    /// Only at activity destruction, after all camera images have been released.
+    /// This context has no sharing partner, so destroying it frees the GL objects too.
+    pub fn deinit(self: *Gpu) void {
+        if (self.display == null) return;
+        _ = c.eglMakeCurrent(self.display, null, null, null);
+        if (self.surface != null) _ = c.eglDestroySurface(self.display, self.surface);
+        if (self.context != null) _ = c.eglDestroyContext(self.display, self.context);
+        _ = c.eglTerminate(self.display);
+        self.* = .{};
     }
 
     fn start(self: *Gpu) !void {

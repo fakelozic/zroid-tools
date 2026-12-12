@@ -220,6 +220,12 @@ pub const Haptics = struct {
         };
     }
 
+    /// The decor view keeps its activity alive until this reference is released.
+    pub fn deinit(self: *Haptics, env: Env) void {
+        if (self.view) |view| env.t().DeleteGlobalRef.?(env.e, view);
+        self.* = .{};
+    }
+
     fn lookUp(self: *Haptics, env: Env, activity: c.jobject) Error!void {
         try env.push(8);
         defer env.pop();

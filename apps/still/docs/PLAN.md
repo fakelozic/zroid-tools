@@ -2,6 +2,19 @@
 
 ## Status
 
+**Viewfinder and self-timer (2026-12-12)**
+- Still uses the shared Android kit to find the space occupied by system bars and the camera
+  cutout. The viewfinder, controls and gallery follow changes in window size and density.
+  The focus loupe uses the same mirroring as the preview.
+- The shutter contracts on capture. The optional 3 and 10 second timers use an absolute
+  deadline and do not vibrate at exposure. The countdown, focus loupe and gallery Undo message
+  no longer need continuous redraws while static.
+- On a Nothing Phone (2a), the live picture opened, both cameras opened in turn, both delay
+  settings worked, and Back cancelled a countdown. The app also reopened in the same process.
+  Actual timed saves were checked with synthetic images only. The front lens on this phone is
+  fixed focus, so checking the front loupe needs another device.
+- Host tests cover timing, cancellation, touch targets, short screens, cutouts and digit rendering.
+
 **Moved into zroid-tools and onto zui (2026-12-11)**, its history kept. Its text and thread handoff
 now come from zui; the camera, the GPU drawing and the Android glue are still its own.
 - Text: Android used to draw the letters once at 16 dp (its Java Canvas, over JNI), and the GPU
@@ -28,7 +41,7 @@ now come from zui; the camera, the GPU drawing and the Android glue are still it
 **Built and installed, not yet tested on a phone:**
 - the pro controls row (ISO, shutter, WB, EV) and the app's own metering
 - the gallery: grid, viewer gestures, share, info, trash and undo
-- front camera
+- front camera photos and orientation
 - haptics
 
 ## Things to check while using it
@@ -60,7 +73,6 @@ now come from zui; the camera, the GPU drawing and the Android glue are still it
 2. **On-device test pass** over adb for everything listed above.
 3. **Polish:**
    - an animation when switching cameras;
-   - a shutter animation;
    - a calmer peaking option;
    - remembering the last camera, maybe.
 4. **Zero shutter lag**, maybe. The NDK has no reprocessing, so this would mean keeping a ring

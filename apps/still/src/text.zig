@@ -15,12 +15,13 @@ const gpu_mod = @import("gpu.zig");
 const Gpu = gpu_mod.Gpu;
 const Color = gpu_mod.Color;
 
-/// The most sizes kept at once. still draws nine (9.5 to 20 dp); a density change brings new ones,
+/// The most sizes kept at once. still draws nine plus the countdown. A density change brings new ones,
 /// and the oldest then makes way.
 const max_sizes = 16;
 
 const Size = struct {
     px: f32,
+    digits_only: bool,
     texture: c.GLuint,
     width: f32,
     height: f32,
@@ -52,8 +53,20 @@ pub const Font = struct {
 
     /// Draws `s` with its baseline starting at (x, y). Needs the GL context current.
     pub fn draw(self: *Font, g: *Gpu, s: []const u8, x: f32, y: f32, size: f32, color: Color) void {
+        self.drawRun(g, s, x, y, size, color, false);
+    }
+
+    /// Centred countdown with a digit-only atlas for this larger size.
+    pub fn countdown(self: *Font, g: *Gpu, seconds: u8, cx: f32, cy: f32, dp: f32, color: Color) void {
+        var buf: [3]u8 = undefined;
+        const s = std.fmt.bufPrint(&buf, "{d}", .{seconds}) catch return;
+        const size = 48 * dp;
+        self.drawRun(g, s, cx - self.width(s, size) / 2, cy + 0.36 * size, size, color, true);
+    }
+
+    fn drawRun(self: *Font, g: *Gpu, s: []const u8, x: f32, y: f32, size: f32, color: Color, digits_only: bool) void {
         if (!self.loaded) return;
-        const at = self.sizeFor(g, size) orelse return;
+        const at = self.sizeFor(g, size, digits_only) orelse return;
         const baseline = @round(y);
         var pen = ztext.Pen.init(&self.fonts, bake.style(size), s);
         while (pen.next()) |p| {
@@ -81,11 +94,11 @@ pub const Font = struct {
     }
 
     /// The letters at `px` pixels, baked and uploaded the first time.
-    fn sizeFor(self: *Font, g: *Gpu, px: f32) ?*const Size {
-        for (&self.sizes) |*slot| if (slot.*) |*s| if (s.px == px) return s;
+    fn sizeFor(self: *Font, g: *Gpu, px: f32, digits_only: bool) ?*const Size {
+        for (&self.sizes) |*slot| if (slot.*) |*s| if (s.px == px and s.digits_only == digits_only) return s;
         const began = log.now();
         const gpa = std.heap.c_allocator;
-        var atlas = bake.bake(gpa, &self.fonts, px) catch |e| {
+        var atlas = bake.bakeSet(gpa, &self.fonts, px, digits_only) catch |e| {
             log.err("text: no letters at {d:.1} px: {t}", .{ px, e });
             return null;
         };
@@ -100,12 +113,13 @@ pub const Font = struct {
         };
         slot.* = .{
             .px = px,
+            .digits_only = digits_only,
             .texture = g.uploadCoverage(@intCast(atlas.width), @intCast(atlas.height), @intCast(atlas.width), atlas.pixels.ptr),
             .width = @floatFromInt(atlas.width),
             .height = @floatFromInt(atlas.height),
             .glyphs = atlas.glyphs,
         };
-        log.info("text: {d} letters at {d:.1} px in {d:.1} ms ({d}x{d})", .{ bake.count, px, log.ms(began, log.now()), atlas.width, atlas.height });
+        log.info("text: {d} letters at {d:.1} px in {d:.1} ms ({d}x{d})", .{ if (digits_only) @as(usize, 10) else bake.count, px, log.ms(began, log.now()), atlas.width, atlas.height });
         return &slot.*.?;
     }
 };

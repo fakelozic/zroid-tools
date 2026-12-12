@@ -122,3 +122,22 @@ pub fn switchIcon(g: *Gpu, cx: f32, cy: f32, dp: f32, color: Color) void {
         }
     }
 }
+
+/// A stopwatch, also used beside the selected delay.
+pub fn timerIcon(g: *Gpu, cx: f32, cy: f32, dp: f32, color: Color) void {
+    const w = 1.8 * dp;
+    g.circle(cx, cy + dp, 9.5 * dp, w, color);
+    g.line(cx, cy - 10.8 * dp, 6 * dp, w, 0, color);
+    g.line(cx + 7.5 * dp, cy - 6.5 * dp, 3.4 * dp, w, -std.math.pi / 4.0, color);
+    g.line(cx + 1.7 * dp, cy - 0.7 * dp, 6.5 * dp, w, -std.math.pi / 4.0, color);
+    g.circle(cx, cy + dp, 1.5 * dp, 0, color);
+}
+
+/// The empty gallery button still looks like a way to open photos.
+pub fn galleryIcon(g: *Gpu, cx: f32, cy: f32, dp: f32) void {
+    const color: Color = .{ 1, 1, 1, 0.8 };
+    g.shape(.{ .x = cx - 12 * dp, .y = cy - 10 * dp, .w = 24 * dp, .h = 20 * dp }, 4 * dp, 1.7 * dp, color);
+    g.circle(cx - 5 * dp, cy - 3 * dp, 2.2 * dp, 0, color);
+    g.line(cx - 2.5 * dp, cy + 3 * dp, 15 * dp, 1.8 * dp, -std.math.pi / 4.0, color);
+    g.line(cx + 7 * dp, cy + 1.5 * dp, 11 * dp, 1.8 * dp, std.math.pi / 4.0, color);
+}

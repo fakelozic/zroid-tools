@@ -21,6 +21,8 @@ const Settings = @import("settings.zig").Settings;
 const gallery_mod = @import("gallery.zig");
 const Gallery = gallery_mod.Gallery;
 const library = @import("library.zig");
+const shutter = @import("shutter.zig");
+const Layout = @import("layout.zig").Layout;
 
 const id_events = 1;
 const id_input = 2;
@@ -33,80 +35,6 @@ const pressed_grey: gpu_mod.Color = .{ 0.72, 0.72, 0.72, 1 };
 
 /// How long the picture dims after a photo, so it's clear one was taken.
 const flash_ns = 140 * std.time.ns_per_ms;
-
-const Layout = struct {
-    preview: Rect,
-    shutter_x: f32,
-    shutter_y: f32,
-    shutter_r: f32,
-    /// The top bar's buttons: centres, and how near a touch must be.
-    level_x: f32,
-    grid_x: f32,
-    raw_x: f32,
-    buttons_y: f32,
-    button_r: f32,
-    /// The row of controls under the picture (just focus, for now) and the focus dial.
-    bar_y: f32,
-    dial: Rect,
-    /// The gallery button, left of the shutter: its middle and half its size.
-    thumb_x: f32,
-    thumb_r: f32,
-    /// The front/back camera button, right of the shutter.
-    switch_x: f32,
-    dp: f32,
-
-    fn of(w: f32, h: f32, dp: f32) Layout {
-        const preview_h = w * 4.0 / 3.0;
-        const top = @min(64 * dp, @max(0, h - preview_h));
-        const bottom = top + preview_h;
-        return .{
-            .preview = .{ .x = 0, .y = top, .w = w, .h = preview_h },
-            .shutter_x = w / 2,
-            .shutter_y = bottom + (h - bottom) * 0.45,
-            .shutter_r = 38 * dp,
-            // On the left: the status bar is hidden, but Android's camera-in-use dot shows
-            // top right regardless.
-            .grid_x = 36 * dp,
-            .level_x = 92 * dp,
-            .raw_x = 152 * dp,
-            .buttons_y = @max(top / 2, 24 * dp),
-            .button_r = 26 * dp,
-            .bar_y = bottom + 34 * dp,
-            .dial = .{ .x = 0, .y = bottom - 64 * dp, .w = w, .h = 64 * dp },
-            .thumb_x = w / 2 - 120 * dp,
-            .thumb_r = 26 * dp,
-            .switch_x = w / 2 + 120 * dp,
-            .dp = dp,
-        };
-    }
-
-    fn onShutter(l: Layout, x: f32, y: f32) bool {
-        return near(x, y, l.shutter_x, l.shutter_y, l.shutter_r + 16 * l.dp);
-    }
-
-    /// The row's button under (x, y), if any.
-    fn chipAt(l: Layout, x: f32, y: f32) ?Control {
-        if (@abs(y - l.bar_y) > 26 * l.dp or x < 0 or x >= l.preview.w) return null;
-        const slot: usize = @intFromFloat(x / (l.preview.w / 5));
-        return @fromBackingInt(@intCast(@min(slot, 4)));
-    }
-
-    fn chipX(l: Layout, control: Control) f32 {
-        return l.preview.w / 5 * (@as(f32, @floatFromInt(@backingInt(control))) + 0.5);
-    }
-
-    /// Where (x, y) is in the picture, 0..1 across and down; null if outside it.
-    fn inPreview(l: Layout, x: f32, y: f32) ?[2]f32 {
-        if (!l.preview.contains(x, y)) return null;
-        return .{ (x - l.preview.x) / l.preview.w, (y - l.preview.y) / l.preview.h };
-    }
-
-    fn near(x: f32, y: f32, cx: f32, cy: f32, reach: f32) bool {
-        const dx = x - cx;
-        const dy = y - cy;
-        return dx * dx + dy * dy <= reach * reach;
-    }
-};
 
 const package = "io.github.fakelozic.still";
 
@@ -154,12 +82,17 @@ const App = struct {
     camera: Camera,
     input: ?*c.AInputQueue = null,
     layout: Layout = undefined,
+    insets: ?[2]i32 = null,
+    density: f32,
     resumed: bool = false,
     allowed: bool = false,
     dirty: bool = true,
     quit: bool = false,
     /// A finger is on the shutter.
     pressing: bool = false,
+    timer: shutter.Timer = .{},
+    /// Consume the matching Back release after cancelling on key down.
+    timer_back: bool = false,
     flash_until: u64 = 0,
     first_frame_shown: bool = false,
     /// The accelerometer, for which way up the phone is held.
@@ -223,33 +156,61 @@ const App = struct {
         }
     }
 
+    fn relayout(self: *App) void {
+        self.cancelInput();
+        self.layout = Layout.of(self.gpu.width, self.gpu.height, self.density, self.insets);
+        const p = self.layout.preview;
+        log.info("viewfinder: {d:.0}x{d:.0}, toolbar y {d:.0}, shutter y {d:.0}", .{ p.w, p.h, self.layout.buttons_y, self.layout.shutter_y });
+        if (self.ring) |*r| {
+            r.x = p.x + r.p[0] * p.w;
+            r.y = p.y + r.p[1] * p.h;
+        }
+        if (self.gallery.view != .closed) self.gallery.resize(self.layout);
+    }
+
     fn handle(self: *App, event: main.Event) void {
         switch (event) {
             .window_created => |window| {
                 self.since("window");
-                self.gpu.attach(window) catch |e| log.err("app: can't draw: {t}", .{e});
+                self.insets = window.insets;
+                self.gpu.attach(window.handle) catch |e| {
+                    log.err("app: can't draw: {t}", .{e});
+                    self.gpu.detach();
+                    return;
+                };
                 self.since("drawing set up");
                 if (!self.font.ready()) {
                     self.font.load() catch |e| log.err("app: no text: {t}", .{e});
                     self.since("text ready");
                 }
-                self.layout = Layout.of(self.gpu.width, self.gpu.height, self.glue.density);
-                self.dirty = true;
+                self.relayout();
                 self.draw();
             },
             .window_destroyed => {
+                self.cancelInput();
                 self.gpu.dropFrames();
                 self.gpu.detach();
             },
-            .window_redraw => {
+            .window_redraw => |window| {
+                const resized = self.gpu.resized(window.handle);
+                const changed = window.insets != null and !std.meta.eql(self.insets, window.insets);
+                if (changed) self.insets = window.insets;
+                if (self.gpu.ready() and (changed or resized)) self.relayout();
                 self.dirty = true;
                 self.draw();
+            },
+            .config_changed => |density| {
+                if (density != self.density) {
+                    self.density = density;
+                    if (self.gpu.ready()) self.relayout();
+                }
             },
             .input_created => |queue| {
                 c.AInputQueue_attachLooper(queue, self.looper, id_input, null, null);
                 self.input = queue;
             },
             .input_destroyed => {
+                self.cancelInput();
                 if (self.input) |q| c.AInputQueue_detachLooper(q);
                 self.input = null;
             },
@@ -257,13 +218,15 @@ const App = struct {
                 self.since("in front");
                 self.resumed = true;
                 self.allowed = allowed;
-                self.listen(true);
+                self.dirty = true;
+                if (self.gallery.view == .closed) self.listen(true);
                 if (allowed) self.openCamera();
                 // Photos may have been deleted elsewhere meanwhile.
                 if (self.first_frame_shown) if (self.env) |env| self.gallery.refresh(env);
             },
             .paused => {
                 self.resumed = false;
+                self.timer = .{};
                 self.listen(false);
                 self.closeCamera();
             },
@@ -276,7 +239,10 @@ const App = struct {
                 }
                 if (self.input) |q| c.AInputQueue_detachLooper(q);
                 self.input = null;
-                self.gpu.detach();
+                self.gallery.deinit();
+                self.gpu.deinit();
+                if (self.camera.manager) |manager| c.ACameraManager_delete(manager);
+                if (self.env) |env| self.haptics.deinit(env);
                 _ = c.ALooper_removeFd(self.looper, self.glue.bell.fd);
                 _ = c.ALooper_removeFd(self.looper, self.camera.frames.fd);
                 if (library.isStarted()) _ = c.ALooper_removeFd(self.looper, library.ready.fd);
@@ -363,6 +329,7 @@ const App = struct {
     }
 
     fn closeCamera(self: *App) void {
+        self.cancelInput();
         // The GPU's hold on camera buffers goes first, then the camera.
         self.gpu.dropFrames();
         self.camera.close();
@@ -377,7 +344,8 @@ const App = struct {
         _ = self.camera.frames.take();
         const image = self.camera.latest() orelse return;
         if (!self.gpu.hasFrame()) self.since("first camera frame");
-        if (!self.gpu.ready()) {
+        // A late preview frame must not restart metering behind the gallery.
+        if (!self.gpu.ready() or self.gallery.view != .closed) {
             c.AImage_delete(image);
             return;
         }
@@ -609,6 +577,17 @@ const App = struct {
             c.AINPUT_EVENT_TYPE_KEY => {
                 const code = c.AKeyEvent_getKeyCode(event);
                 if (code == c.AKEYCODE_BACK) {
+                    if (self.timer_back) {
+                        if (c.AKeyEvent_getAction(event) == c.AKEY_EVENT_ACTION_UP) self.timer_back = false;
+                        return true;
+                    }
+                    if (self.timer.remaining != 0) {
+                        self.timer_back = c.AKeyEvent_getAction(event) == c.AKEY_EVENT_ACTION_DOWN;
+                        self.timer.cancel();
+                        log.info("timer: cancelled", .{});
+                        self.dirty = true;
+                        return true;
+                    }
                     if (self.gallery.view == .closed) return false;
                     if (c.AKeyEvent_getAction(event) == c.AKEY_EVENT_ACTION_UP) self.galleryBack();
                     return true;
@@ -616,10 +595,11 @@ const App = struct {
                 if (self.gallery.view != .closed) return false;
                 if (code != c.AKEYCODE_VOLUME_UP and code != c.AKEYCODE_VOLUME_DOWN and code != c.AKEYCODE_CAMERA) return false;
                 // Volume keys are a shutter, the way they are in most camera apps.
-                if (c.AKeyEvent_getAction(event) == c.AKEY_EVENT_ACTION_DOWN and c.AKeyEvent_getRepeatCount(event) == 0) self.shoot();
+                if (c.AKeyEvent_getAction(event) == c.AKEY_EVENT_ACTION_DOWN and c.AKeyEvent_getRepeatCount(event) == 0) self.pressShutter();
                 return true;
             },
             c.AINPUT_EVENT_TYPE_MOTION => {
+                if (!self.resumed or !self.gpu.ready()) return false;
                 if (self.gallery.view != .closed) {
                     if (self.env) |env| self.gallery.onMotion(event, env, self.glue.activity.*.clazz, &self.gpu);
                     if (self.gallery.view == .closed) self.leftGallery();
@@ -637,17 +617,16 @@ const App = struct {
                 if (action == c.AMOTION_EVENT_ACTION_UP and self.thumb_pressed and Layout.near(x, y, l.thumb_x, l.shutter_y, l.thumb_r + 14 * l.dp)) self.openGallery();
                 if (action != c.AMOTION_EVENT_ACTION_DOWN and action != c.AMOTION_EVENT_ACTION_MOVE) self.thumb_pressed = false;
                 switch (action) {
-                    // The photo is taken as the finger lands, not when it lifts: that's the
-                    // fastest a press can be.
+                    // With the timer off, submit the shot as the finger lands.
                     c.AMOTION_EVENT_ACTION_DOWN => if (on) {
                         self.pressing = true;
-                        self.shoot();
+                        self.pressShutter();
                     } else if (Layout.near(x, y, l.switch_x, l.shutter_y, l.thumb_r + 14 * l.dp)) {
                         self.flipCamera();
                     } else if (Layout.near(x, y, l.thumb_x, l.shutter_y, l.thumb_r + 14 * l.dp)) {
                         self.thumb_pressed = true;
-                    } else if (l.chipAt(x, y)) |control| {
-                        self.tapChip(control);
+                    } else if (l.chipAt(x, y)) |slot| {
+                        self.tapChip(@fromBackingInt(@intCast(slot)));
                     } else if (self.open != null and l.dial.contains(x, y)) {
                         const a = controls.autoButton(l.dial, l.dp);
                         if (Layout.near(x, y, a[0], a[1], a[2] + 8 * l.dp)) {
@@ -658,12 +637,16 @@ const App = struct {
                         }
                     } else if (l.inPreview(x, y) != null) {
                         self.touch = .{ .on = .preview, .x = x, .y = y, .at = log.now() };
-                    } else if (Layout.near(x, y, self.layout.grid_x, self.layout.buttons_y, self.layout.button_r)) {
+                    } else if (Layout.near(x, y, l.timer_x, l.buttons_y, l.button_r)) {
+                        self.timer.cycle();
+                        log.info("timer: {t}", .{self.timer.delay});
+                        self.feel(jni.Haptics.tick);
+                    } else if (Layout.near(x, y, l.grid_x, l.buttons_y, l.button_r)) {
                         self.settings.grid = !self.settings.grid;
                         self.saveSettings();
                     } else if (self.camera.can_raw and Layout.near(x, y, l.raw_x, l.buttons_y, l.button_r)) {
                         self.toggleRaw();
-                    } else if (Layout.near(x, y, self.layout.level_x, self.layout.buttons_y, self.layout.button_r)) {
+                    } else if (Layout.near(x, y, l.level_x, l.buttons_y, l.button_r)) {
                         self.settings.level = !self.settings.level;
                         self.saveSettings();
                         if (self.resumed) self.listen(true);
@@ -818,13 +801,25 @@ const App = struct {
         self.dirty = true;
     }
 
-    fn openGallery(self: *App) void {
-        const env = self.env orelse return;
+    /// No pending shutter or focus gesture may survive a change of camera,
+    /// preview surface or input queue, or a trip to the gallery.
+    fn cancelInput(self: *App) void {
+        self.timer.cancel();
+        self.timer_back = false;
+        self.flash_until = 0;
+        self.loupe_until = 0;
         self.thumb_pressed = false;
         self.pressing = false;
         self.touch = null;
+        self.dirty = true;
+    }
+
+    fn openGallery(self: *App) void {
+        const env = self.env orelse return;
+        self.cancelInput();
+        self.listen(false);
         self.camera.pause();
-        self.gallery.open(env, self.gpu.width, self.gpu.height, self.layout.dp);
+        self.gallery.open(env, self.layout);
         self.dirty = true;
     }
 
@@ -836,6 +831,7 @@ const App = struct {
 
     /// Back to the camera: the live picture starts again.
     fn leftGallery(self: *App) void {
+        if (self.resumed) self.listen(true);
         if (self.camera.isOpen()) self.send(.none);
         self.dirty = true;
     }
@@ -855,40 +851,95 @@ const App = struct {
         if (self.glue.activity.*.internalDataPath) |dir| self.settings.save(dir);
     }
 
-    fn shoot(self: *App) void {
-        if (!self.camera.shoot(self.turn)) return;
-        self.feel(jni.Haptics.click);
-        self.flash_until = log.now() + flash_ns;
-        self.dirty = true;
+    fn pressShutter(self: *App) void {
+        if (!self.resumed or !self.gpu.ready() or !self.camera.isOpen()) return;
+        switch (self.timer.press(log.now())) {
+            .capture => self.shoot(false),
+            .started, .cancelled => |action| {
+                log.info("timer: {t}", .{action});
+                self.loupe_until = 0;
+                self.feel(jni.Haptics.tick);
+                self.dirty = true;
+            },
+        }
     }
 
-    fn animating(self: *const App) bool {
+    fn shoot(self: *App, timed: bool) void {
+        self.dirty = true;
+        if (!self.camera.shoot(self.turn)) return;
+        // A timer shot should be free of vibration at the moment of exposure.
+        if (!timed) self.feel(jni.Haptics.click);
+        self.flash_until = log.now() + flash_ns;
+    }
+
+    /// A static loupe, a held finger, a countdown or an Undo message only needs
+    /// one wake-up at its next change. Camera frames still wake us as they arrive.
+    fn waitMs(self: *const App) c_int {
+        if (!self.resumed or !self.gpu.ready()) return -1;
+        if (self.gallery_busy or self.flash_until != 0) return 0;
         const now = log.now();
-        return self.gallery_busy or now < self.flash_until or (self.open == .focus and now < self.loupe_until + 100 * std.time.ns_per_ms);
+        if (self.gallery.view != .closed) {
+            return shutter.waitMs(now, if (self.gallery.toast) |t| t.until else null);
+        }
+        var next = self.timer.next();
+        if (self.open == .focus and self.loupe_until != 0)
+            next = @min(next orelse self.loupe_until, self.loupe_until);
+        if (self.touch) |t| {
+            if (t.on == .preview and !t.moved and !t.held and self.open != .focus) {
+                const at = t.at + long_press_ns;
+                next = @min(next orelse at, at);
+            }
+        }
+        return shutter.waitMs(now, next);
+    }
+
+    fn tick(self: *App) void {
+        if (!self.resumed or !self.gpu.ready()) return;
+        if (self.gallery.view != .closed) {
+            const moving = self.gallery.tick();
+            if (self.gallery_busy or moving) self.dirty = true;
+            self.gallery_busy = moving;
+            return;
+        }
+        self.gallery_busy = false;
+        self.checkLongPress();
+        const now = log.now();
+        if (self.loupe_until != 0 and now >= self.loupe_until) {
+            self.loupe_until = 0;
+            self.dirty = true;
+        }
+        switch (self.timer.tick(now)) {
+            .idle => {},
+            .redraw => self.dirty = true,
+            .capture => self.shoot(true),
+        }
+        if (self.flash_until != 0) {
+            if (now >= self.flash_until) self.flash_until = 0;
+            self.dirty = true;
+        }
     }
 
     fn draw(self: *App) void {
         if (!self.gpu.ready() or !self.dirty) return;
+        self.dirty = false;
         const l = self.layout;
         self.gpu.begin();
         if (self.gallery.view != .closed) {
             self.gallery.draw(&self.gpu, &self.font);
             self.gpu.end();
-            self.dirty = self.animating();
             return;
         }
         const texel = [2]f32{ 1.0 / @as(f32, camera_mod.preview_w), 1.0 / @as(f32, camera_mod.preview_h) };
         self.gpu.drawFrame(l.preview, self.camera.orientation, texel, .{ .peaking = self.open == .focus, .mirror = self.camera.front });
         const now = log.now();
-        if (now < self.flash_until) {
-            const left: f32 = @as(f32, @floatFromInt(self.flash_until - now)) / flash_ns;
-            self.gpu.shape(l.preview, 0, 0, .{ 0, 0, 0, 0.85 * left });
-        }
+        const flash = @as(f32, @floatFromInt(self.flash_until -| now)) / flash_ns;
+        if (flash > 0) self.gpu.shape(l.preview, 0, 0, .{ 0, 0, 0, 0.75 * flash });
         if (self.settings.grid) overlay.grid(&self.gpu, l.preview, l.dp);
         if (self.settings.level) if (overlay.levelOf(self.gravity, self.turn)) |lv| overlay.level(&self.gpu, l.preview, l.dp, lv);
         overlay.levelIcon(&self.gpu, l.level_x, l.buttons_y, l.dp, self.settings.level);
         overlay.gridIcon(&self.gpu, l.grid_x, l.buttons_y, l.dp, self.settings.grid);
         if (self.camera.can_raw) self.drawRawButton();
+        self.drawTimerButton();
         if (self.ring) |r| focus.ring(&self.gpu, &self.font, r.x, r.y, l.dp, @floatCast(log.ms(r.at, now)), self.camera.status.afState(), r.locked);
         if (self.open) |control| {
             if (control == .focus) {
@@ -903,15 +954,50 @@ const App = struct {
         self.drawThumb();
         self.gpu.circle(l.switch_x, l.shutter_y, l.thumb_r, 0, .{ 1, 1, 1, 0.14 });
         overlay.switchIcon(&self.gpu, l.switch_x, l.shutter_y, l.dp, white);
-        self.gpu.circle(l.shutter_x, l.shutter_y, l.shutter_r, 4 * l.dp, white);
-        self.gpu.circle(l.shutter_x, l.shutter_y, l.shutter_r - (if (self.pressing) 10 * l.dp else 7 * l.dp), 0, if (self.pressing) pressed_grey else white);
+        self.drawShutter(flash);
         self.gpu.end();
         if (!self.first_frame_shown and self.gpu.hasFrame()) {
             self.first_frame_shown = true;
             log.info("app: first live picture on screen {d:.0} ms after start", .{log.ms(self.glue.created_at, log.now())});
             if (self.env) |env| self.gallery.refresh(env);
         }
-        self.dirty = self.animating();
+    }
+
+    fn drawTimerButton(self: *App) void {
+        const l = self.layout;
+        const dp = l.dp;
+        const x = l.timer_x;
+        const y = l.buttons_y;
+        if (self.timer.delay == .off) {
+            overlay.timerIcon(&self.gpu, x, y, dp, white);
+            return;
+        }
+        const ink: gpu_mod.Color = .{ 0, 0, 0, 1 };
+        const box: Rect = .{ .x = x - 26 * dp, .y = y - 13 * dp, .w = 52 * dp, .h = 26 * dp };
+        self.gpu.shape(box, 13 * dp, 0, overlay.yellow);
+        overlay.timerIcon(&self.gpu, x - 13 * dp, y, 0.72 * dp, ink);
+        self.font.center(&self.gpu, self.timer.delay.label(), x + 9 * dp, y + 4.5 * dp, 12 * dp, ink);
+    }
+
+    fn drawShutter(self: *App, flash: f32) void {
+        const l = self.layout;
+        const dp = l.dp;
+        const x = l.shutter_x;
+        const y = l.shutter_y;
+        self.gpu.circle(x, y, l.shutter_r, 4 * dp, if (self.timer.delay == .off) white else overlay.yellow);
+        if (self.timer.remaining == 0) {
+            // Contract on capture, then ease out over the existing preview flash.
+            const inset = @max(if (self.pressing) @as(f32, 3) else 0, 6 * flash * flash);
+            self.gpu.circle(x, y, l.shutter_r - (7 + inset) * dp, 0, if (self.pressing) pressed_grey else white);
+            return;
+        }
+        // A stop button replaces the shutter for the duration of the countdown.
+        const stop: Rect = .{ .x = x - 14 * dp, .y = y - 14 * dp, .w = 28 * dp, .h = 28 * dp };
+        self.gpu.shape(stop, 6 * dp, 0, overlay.yellow);
+        const show_glass = self.open == .focus and self.loupe_until != 0;
+        const cy = l.preview.y + if (show_glass) l.preview.h * 0.62 else @min(74 * dp, l.preview.h / 3);
+        self.gpu.circle(x, cy, 42 * dp, 0, .{ 0, 0, 0, 0.72 });
+        self.font.countdown(&self.gpu, self.timer.remaining, x, cy, dp, white);
     }
 
     /// "RAW" in a small box: filled yellow when DNGs are being saved too.
@@ -936,6 +1022,7 @@ const App = struct {
             self.gpu.photo(t.tex, box, gallery_mod.squareUv(t), 12 * l.dp, 1, 0);
         } else {
             self.gpu.shape(box, 12 * l.dp, 0, .{ 0.14, 0.14, 0.14, 1 });
+            overlay.galleryIcon(&self.gpu, l.thumb_x, l.shutter_y, l.dp);
         }
         self.gpu.shape(box, 12 * l.dp, 1.5 * l.dp, .{ 1, 1, 1, 0.85 });
     }
@@ -945,7 +1032,7 @@ const App = struct {
         const l = self.layout;
         const s = &self.camera.status;
         const both = self.iso != null and self.shutter_ns != null;
-        const w = l.preview.w / 5 - 6 * l.dp;
+        const w = l.width / 5 - 6 * l.dp;
         var buf: [5][24]u8 = undefined;
         const iso_now = self.iso orelse (if (self.shutter_ns != null) self.auto_iso else @atomicLoad(i32, &s.iso, .monotonic));
         const ns_now = self.shutter_ns orelse (if (self.iso != null) self.auto_ns else @atomicLoad(i64, &s.exposure_ns, .monotonic));
@@ -962,21 +1049,20 @@ const App = struct {
             else
                 .{ .caption = "EV", .value = controls.evLabel(&buf[4], self.ev), .manual = self.ev != 0, .open = self.open == .ev },
         };
-        for (chips, 0..) |chip, i| controls.chip(&self.gpu, &self.font, l.chipX(@fromBackingInt(@intCast(i))), l.bar_y, w, l.dp, chip);
+        for (chips, 0..) |chip, i| controls.chip(&self.gpu, &self.font, l.chipX(i), l.bar_y, w, l.dp, chip);
     }
 
     /// A square of the picture around `loupe_at`, about four times bigger, near the top.
     fn drawLoupe(self: *App, texel: [2]f32) void {
         const l = self.layout;
-        const size = 170 * l.dp;
-        const r: Rect = .{ .x = l.preview.x + (l.preview.w - size) / 2, .y = l.preview.y + 20 * l.dp, .w = size, .h = size };
-        const zoom = 4.0;
-        const cw = size / l.preview.w / zoom;
-        const ch = size / l.preview.h / zoom;
-        const cx = std.math.clamp(self.loupe_at[0], cw / 2, 1 - cw / 2);
-        const cy = std.math.clamp(self.loupe_at[1], ch / 2, 1 - ch / 2);
-        self.gpu.drawFrame(r, self.camera.orientation, texel, .{ .crop = .{ cx, cy, cw, ch }, .peaking = true, .radius = 14 * l.dp });
-        self.gpu.shape(r, 14 * l.dp, 1.5 * l.dp, .{ 1, 1, 1, 0.9 });
+        const glass = l.loupe(self.loupe_at);
+        self.gpu.drawFrame(glass.box, self.camera.orientation, texel, .{
+            .crop = glass.crop,
+            .peaking = true,
+            .mirror = self.camera.front,
+            .radius = 14 * l.dp,
+        });
+        self.gpu.shape(glass.box, 14 * l.dp, 1.5 * l.dp, .{ 1, 1, 1, 0.9 });
     }
 };
 
@@ -987,6 +1073,7 @@ pub fn run(glue: *main.Glue) void {
     };
     var self = App{
         .glue = glue,
+        .density = glue.density,
         .looper = looper,
         .camera = Camera.init() catch {
             log.err("app: no camera bell", .{});
@@ -1002,10 +1089,8 @@ pub fn run(glue: *main.Glue) void {
     if (library.isStarted()) _ = c.ALooper_addFd(looper, library.ready.fd, id_library, c.ALOOPER_EVENT_INPUT, null, null);
 
     while (!self.quit) {
-        // Sleep until something happens, unless an animation is running; then take everything
-        // that's waiting and draw once.
-        // A finger held on the picture may become a long press: look again soon.
-        var timeout: c_int = if (self.animating()) 0 else if (self.touch != null) 30 else -1;
+        // Drain input and lifecycle events before any timer can fire.
+        var timeout = self.waitMs();
         while (!self.quit) {
             var fd: c_int = 0;
             var events: c_int = 0;
@@ -1023,9 +1108,7 @@ pub fn run(glue: *main.Glue) void {
             }
         }
         if (!self.quit) {
-            self.checkLongPress();
-            self.gallery_busy = self.gallery.view != .closed and self.gallery.tick();
-            if (self.animating()) self.dirty = true;
+            self.tick();
             self.draw();
         }
     }

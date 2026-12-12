@@ -7,6 +7,7 @@ const c = @import("c");
 const gpu_mod = @import("gpu.zig");
 const Gpu = gpu_mod.Gpu;
 const Rect = gpu_mod.Rect;
+const Layout = @import("layout.zig").Layout;
 const Color = gpu_mod.Color;
 const Font = @import("text.zig").Font;
 const library = @import("library.zig");
@@ -84,6 +85,8 @@ pub const Gallery = struct {
     w: f32 = 0,
     h: f32 = 0,
     dp: f32 = 1,
+    header_y: f32 = 0,
+    bottom_inset: f32 = 0,
     /// The grid: how far it's scrolled, and its fling speed (px/s).
     scroll: f32 = 0,
     velocity: f32 = 0,
@@ -247,17 +250,39 @@ pub const Gallery = struct {
     // -----------------------------------------------------------------------------------------
     // Opening and closing
 
-    pub fn open(self: *Gallery, env: jni.Env, w: f32, h: f32, dp: f32) void {
-        self.w = w;
-        self.h = h;
-        self.dp = dp;
+    pub fn open(self: *Gallery, env: jni.Env, layout: Layout) void {
         self.refresh(env);
         self.view = .grid;
         self.scroll = 0;
-        self.velocity = 0;
         self.info = null;
+        self.resize(layout);
+    }
+
+    /// Keep the current photo, but discard gesture coordinates in the old window.
+    pub fn resize(self: *Gallery, layout: Layout) void {
+        self.w = layout.width;
+        self.h = layout.height;
+        self.dp = layout.dp;
+        self.header_y = layout.buttons_y;
+        self.bottom_inset = layout.bottom_inset;
         self.finger = null;
         self.pinch = null;
+        self.pressed = null;
+        self.last_tap = 0;
+        self.velocity = 0;
+        self.scroll = @min(self.scroll, self.maxScroll());
+        self.slide = 0;
+        self.slide_to = 0;
+        self.resetZoom(true);
+    }
+
+    /// The app is going away. The private GL context releases all the textures.
+    pub fn deinit(self: *Gallery) void {
+        const gpa = std.heap.c_allocator;
+        self.photos.deinit(gpa);
+        self.thumbs.deinit(gpa);
+        self.fulls.deinit(gpa);
+        self.asked.deinit(gpa);
     }
 
     pub fn close(self: *Gallery, g: *Gpu) void {
@@ -323,7 +348,7 @@ pub const Gallery = struct {
     // The grid's geometry
 
     fn top(self: *const Gallery) f32 {
-        return 64 * self.dp;
+        return self.header_y + 26 * self.dp;
     }
 
     fn gap(self: *const Gallery) f32 {
@@ -417,9 +442,9 @@ pub const Gallery = struct {
             if (x > r.x + r.w - 96 * dp and r.contains(x, y)) return .undo;
         }
         if (self.view == .grid or self.chrome) {
-            if (y < 64 * dp and x < 80 * dp) return .back;
+            if (y < self.top() and x < 80 * dp) return .back;
         }
-        if (self.view == .photo and self.chrome and y > self.h - 84 * dp) {
+        if (self.view == .photo and self.chrome and y > self.h - self.bottom_inset - 60 * dp) {
             const third = self.w / 3;
             return if (x < third) .share else if (x < third * 2) .info else .delete;
         }
@@ -428,7 +453,7 @@ pub const Gallery = struct {
 
     fn toastRect(self: *const Gallery) Rect {
         const w = @min(self.w - 32 * self.dp, 340 * self.dp);
-        const y = if (self.view == .photo and self.chrome) self.h - 150 * self.dp else self.h - 90 * self.dp;
+        const y = if (self.view == .photo and self.chrome) self.h - self.bottom_inset - 126 * self.dp else self.h - self.bottom_inset - 66 * self.dp;
         return .{ .x = (self.w - w) / 2, .y = y, .w = w, .h = 52 * self.dp };
     }
 
@@ -691,9 +716,11 @@ pub const Gallery = struct {
         const dt: f32 = if (self.ticked == 0) 0.016 else @min(@as(f32, @floatFromInt(now - self.ticked)) / 1e9, 0.05);
         self.ticked = now;
         var busy = false;
-        if (self.toast) |t| {
-            if (now > t.until) self.toast = null else busy = true;
-        }
+        // The looper wakes at expiry. The static Undo message needs no animation.
+        if (self.toast) |t| if (now >= t.until) {
+            self.toast = null;
+            busy = true;
+        };
         switch (self.view) {
             .grid => if (self.velocity != 0) {
                 self.scroll = std.math.clamp(self.scroll + self.velocity * dt, 0, self.maxScroll());
@@ -752,11 +779,11 @@ pub const Gallery = struct {
         }
         // The header, over what scrolls under it.
         g.shape(.{ .x = 0, .y = 0, .w = self.w, .h = self.top() }, 0, 0, .{ 0, 0, 0, 0.92 });
-        chevron(g, 28 * dp, 32 * dp, dp, if (self.pressed == .back) grey else white);
-        font.draw(g, "still", 52 * dp, 39 * dp, 20 * dp, white);
+        chevron(g, 28 * dp, self.header_y, dp, if (self.pressed == .back) grey else white);
+        font.draw(g, "still", 52 * dp, self.header_y + 7 * dp, 20 * dp, white);
         var buf: [32]u8 = undefined;
         const count = std.fmt.bufPrint(&buf, "{d} photo{s}", .{ n, if (n == 1) "" else "s" }) catch "";
-        font.draw(g, count, self.w - 16 * dp - font.width(count, 13 * dp), 38 * dp, 13 * dp, grey);
+        font.draw(g, count, self.w - 16 * dp - font.width(count, 13 * dp), self.header_y + 5 * dp, 13 * dp, grey);
     }
 
     fn drawPhoto(self: *Gallery, g: *Gpu, font: *Font) void {
@@ -776,24 +803,24 @@ pub const Gallery = struct {
         }
         if (!self.chrome or pull > 0) return;
         // Top: back and when it was taken; bottom: share, info, delete.
-        g.shape(.{ .x = 0, .y = 0, .w = self.w, .h = 64 * dp }, 0, 0, .{ 0, 0, 0, 0.55 });
-        chevron(g, 28 * dp, 32 * dp, dp, if (self.pressed == .back) grey else white);
+        g.shape(.{ .x = 0, .y = 0, .w = self.w, .h = self.top() }, 0, 0, .{ 0, 0, 0, 0.55 });
+        chevron(g, 28 * dp, self.header_y, dp, if (self.pressed == .back) grey else white);
         if (self.current()) |p| {
             var buf: [48]u8 = undefined;
-            font.draw(g, dateLabel(&buf, p.taken_ms), 52 * dp, 38 * dp, 15 * dp, white);
+            font.draw(g, dateLabel(&buf, p.taken_ms), 52 * dp, self.header_y + 6 * dp, 15 * dp, white);
             var nbuf: [24]u8 = undefined;
             const pos = std.fmt.bufPrint(&nbuf, "{d} / {d}", .{ self.index + 1, self.photos.items.len }) catch "";
-            font.draw(g, pos, self.w - 16 * dp - font.width(pos, 13 * dp), 38 * dp, 13 * dp, grey);
+            font.draw(g, pos, self.w - 16 * dp - font.width(pos, 13 * dp), self.header_y + 5 * dp, 13 * dp, grey);
         }
-        const bar_y = self.h - 84 * dp;
-        g.shape(.{ .x = 0, .y = bar_y, .w = self.w, .h = 84 * dp }, 0, 0, .{ 0, 0, 0, 0.55 });
+        const bar_y = self.h - self.bottom_inset - 60 * dp;
+        g.shape(.{ .x = 0, .y = bar_y, .w = self.w, .h = self.h - bar_y }, 0, 0, .{ 0, 0, 0, 0.55 });
         const labels = [3][]const u8{ "Share", "Info", "Delete" };
         const buttons = [3]Button{ .share, .info, .delete };
         for (labels, buttons, 0..) |s, b, i| {
             const cx = self.w / 3 * (@as(f32, @floatFromInt(i)) + 0.5);
             const on = (b == .info and self.info != null);
             const color: Color = if (self.pressed == b) grey else if (on) yellow else white;
-            font.center(g, s, cx, bar_y + 46 * dp, 15 * dp, color);
+            font.center(g, s, cx, bar_y + 36 * dp, 15 * dp, color);
         }
         if (self.info) |*info| if (self.current()) |p| if (p.id == info.id) self.drawInfo(g, font, info.buf[0..info.len]);
     }
@@ -808,7 +835,7 @@ pub const Gallery = struct {
         if (lines == 0) return;
         const line_h = 26 * dp;
         const h = @as(f32, @floatFromInt(lines)) * line_h + 24 * dp;
-        const r: Rect = .{ .x = 12 * dp, .y = self.h - 84 * dp - h - 12 * dp, .w = self.w - 24 * dp, .h = h };
+        const r: Rect = .{ .x = 12 * dp, .y = self.h - self.bottom_inset - 60 * dp - h - 12 * dp, .w = self.w - 24 * dp, .h = h };
         g.shape(r, 16 * dp, 0, .{ 0.08, 0.08, 0.08, 0.92 });
         var y = r.y + 12 * dp + 18 * dp;
         it = std.mem.splitScalar(u8, text, '\n');
