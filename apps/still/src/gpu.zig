@@ -239,9 +239,10 @@ pub const Gpu = struct {
         return self.frame != null;
     }
 
-    pub fn begin(self: *Gpu) void {
+    /// Starts a frame, all of it `paper`.
+    pub fn begin(self: *Gpu, paper: Color) void {
         c.glViewport(0, 0, @intFromFloat(self.width), @intFromFloat(self.height));
-        c.glClearColor(0, 0, 0, 1);
+        c.glClearColor(paper[0], paper[1], paper[2], 1);
         c.glClear(c.GL_COLOR_BUFFER_BIT);
     }
 

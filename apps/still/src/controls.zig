@@ -9,7 +9,10 @@ const Gpu = gpu_mod.Gpu;
 const Rect = gpu_mod.Rect;
 const Color = gpu_mod.Color;
 const Font = @import("text.zig").Font;
-const yellow = @import("overlay.zig").yellow;
+const overlay = @import("overlay.zig");
+const yellow = overlay.yellow;
+const faded = overlay.faded;
+const Look = overlay.Look;
 
 pub const Control = enum { iso, shutter, focus, wb, ev };
 
@@ -260,11 +263,11 @@ pub const Chip = struct {
 };
 
 /// One of the row's buttons: a caption over a value; the value yellow when set by hand.
-pub fn chip(g: *Gpu, font: *Font, cx: f32, cy: f32, w: f32, dp: f32, c: Chip) void {
+pub fn chip(g: *Gpu, font: *Font, cx: f32, cy: f32, w: f32, dp: f32, c: Chip, look: Look) void {
     const h = 46 * dp;
-    if (c.open) g.shape(.{ .x = cx - w / 2, .y = cy - h / 2, .w = w, .h = h }, 12 * dp, 0, .{ 1, 1, 1, 0.14 });
+    if (c.open) g.shape(.{ .x = cx - w / 2, .y = cy - h / 2, .w = w, .h = h }, 12 * dp, 0, faded(look.ink, 0.14));
     const fade: f32 = if (c.dim) 0.35 else 1;
-    font.center(g, c.caption, cx, cy - 6 * dp, 9.5 * dp, .{ 1, 1, 1, 0.55 * fade });
-    const color: Color = if (c.manual) .{ yellow[0], yellow[1], yellow[2], fade } else .{ 1, 1, 1, fade };
+    font.center(g, c.caption, cx, cy - 6 * dp, 9.5 * dp, faded(look.ink, (if (look.paper[0] > 0.5) @as(f32, 0.7) else 0.55) * fade));
+    const color = faded(if (c.manual) look.accent else look.ink, fade);
     font.center(g, c.value, cx, cy + 13 * dp, 14 * dp, color);
 }

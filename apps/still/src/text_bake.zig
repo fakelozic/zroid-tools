@@ -10,6 +10,8 @@
 
 const std = @import("std");
 const ztext = @import("zui").text;
+const light = @import("light.zig");
+const layout = @import("layout.zig");
 
 /// The font: Inter 4.001 SemiBold, subset with `pyftsubset --unicodes=U+0020-007E,U+221E,U+2248,
 /// U+00B1,U+00B7,U+2212,U+00B0,U+2026 --layout-features=kern --no-hinting --desubroutinize`.
@@ -232,4 +234,22 @@ test "the large countdown only bakes digits, even at high density" {
             try std.testing.expectEqual(cp >= '0' and cp <= '9', glyph.w > 0);
         }
     }
+}
+
+test "the light button's labels fit its pill, its hints fit the narrowest screen, all in the font" {
+    var fonts: ztext.Fonts = .{};
+    _ = try fonts.add(inter_semibold);
+    const lenses = [_]light.Caps{ .{ .lamp = true, .auto_flash = true, .always_flash = true }, .{ .front = true } };
+    for (lenses) |caps| for (std.enums.values(light.Mode)) |mode| {
+        if (!caps.offers(mode)) continue;
+        const word = light.label(mode, caps);
+        // As App.drawLightButton lays it out, in dp: bolt, gap, word, and 6 dp at each end.
+        try std.testing.expect(9 + 3 + ztext.measure(&fonts, style(10), word) + 2 * 6 <= layout.light_pill_dp);
+        for (std.enums.values(light.Metering)) |metering| {
+            const text = light.hint(mode, caps, metering);
+            try std.testing.expect(ztext.measure(&fonts, style(12), text) + 24 <= 300 - 16);
+            var it = (try std.unicode.Utf8View.init(text)).iterator();
+            while (it.nextCodepoint()) |cp| try std.testing.expect(index(cp) != null);
+        }
+    };
 }

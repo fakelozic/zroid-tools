@@ -13,6 +13,12 @@ pub const Rect = struct {
     }
 };
 
+/// The top bar's buttons.
+pub const Button = enum { grid, level, light, raw, timer };
+
+/// How wide the light button is at its widest: a bolt and "TORCH" between its neighbours.
+pub const light_pill_dp = 60;
+
 pub const Layout = struct {
     width: f32,
     height: f32,
@@ -24,6 +30,7 @@ pub const Layout = struct {
     /// The top bar's buttons: centres, and how near a touch must be.
     level_x: f32,
     grid_x: f32,
+    light_x: f32,
     raw_x: f32,
     timer_x: f32,
     buttons_y: f32,
@@ -63,6 +70,8 @@ pub const Layout = struct {
             .shutter_r = 38 * dp,
             .grid_x = 36 * dp,
             .level_x = 92 * dp,
+            // In the middle, or a little left of it where the narrowest screens need the room.
+            .light_x = @min(w / 2, w - 154 * dp),
             .raw_x = w - 102 * dp,
             .timer_x = w - 40 * dp,
             .buttons_y = top - 26 * dp,
@@ -78,6 +87,29 @@ pub const Layout = struct {
 
     pub fn onShutter(l: Layout, x: f32, y: f32) bool {
         return near(x, y, l.shutter_x, l.shutter_y, l.shutter_r + 16 * l.dp);
+    }
+
+    /// The top bar's button under (x, y), if any.
+    pub fn buttonAt(l: Layout, x: f32, y: f32) ?Button {
+        inline for (.{ "grid", "level", "light", "raw", "timer" }) |name| {
+            if (near(x, y, @field(l, name ++ "_x"), l.buttons_y, l.button_r)) return @field(Button, name);
+        }
+        return null;
+    }
+
+    /// With the screen as a light: the picture smaller in its place, the rest left for white.
+    /// Every other control stays where it was.
+    pub fn framed(l: Layout) Layout {
+        const scale = 0.68;
+        var out = l;
+        const p = l.preview;
+        out.preview = .{
+            .x = p.x + p.w * (1 - scale) / 2,
+            .y = p.y + p.h * (1 - scale) / 2,
+            .w = p.w * scale,
+            .h = p.h * scale,
+        };
+        return out;
     }
 
     /// The row's button under (x, y), if any.
@@ -130,7 +162,17 @@ test "short, tall and wide screens keep the photo and every touch target separat
         try std.testing.expect(p.x >= -0.001 and p.x + p.w <= w + 0.001);
         try std.testing.expect(l.buttons_y - 13 * dp >= 40 * dp - 0.001);
         try std.testing.expect(l.buttons_y + l.button_r <= p.y + 0.001);
-        try std.testing.expect(l.raw_x - l.level_x >= l.button_r * 2);
+        // No top button reaches into another's touch area, and each answers at its middle.
+        const tops = [_]struct { f32, Button }{ .{ l.grid_x, .grid }, .{ l.level_x, .level }, .{ l.light_x, .light }, .{ l.raw_x, .raw }, .{ l.timer_x, .timer } };
+        for (tops, 0..) |top, i| {
+            try std.testing.expectEqual(top[1], l.buttonAt(top[0], l.buttons_y).?);
+            if (i > 0) try std.testing.expect(top[0] - tops[i - 1][0] >= l.button_r * 2 - 0.001);
+            // Clear of the picture: a tap there focuses.
+            try std.testing.expect(l.inPreview(top[0], l.buttons_y + l.button_r - 0.01 * dp) == null);
+        }
+        // The light's pill clears the level's icon and the RAW box at its widest.
+        try std.testing.expect(l.light_x - light_pill_dp * dp / 2 >= l.level_x + 13 * dp);
+        try std.testing.expect(l.light_x + light_pill_dp * dp / 2 <= l.raw_x - 21 * dp + 0.001);
         try std.testing.expect(l.bar_y - 26 * dp >= p.y + p.h);
         try std.testing.expect(l.shutter_y - 54 * dp > l.bar_y + 26 * dp);
         try std.testing.expect(l.shutter_y + l.shutter_r + 24 * dp <= h);
@@ -180,4 +222,33 @@ test "system bars and cutouts stay outside the toolbar and shutter" {
     const tall = Layout.of(1084, 2412, 375.0 / 160.0, .{ 126, 0 });
     try std.testing.expectEqual(@as(f32, 1084), tall.preview.w);
     try std.testing.expect(tall.buttons_y - tall.button_r >= 126);
+}
+
+test "the screen's light leaves a whole picture, and white on most of the screen" {
+    for ([_][3]f32{ .{ 1084, 2412, 375.0 / 160.0 }, .{ 720, 1280, 2 }, .{ 300, 420, 1 }, .{ 2560, 1600, 2 } }) |screen| {
+        const l = Layout.of(screen[0], screen[1], screen[2], null);
+        const lit = l.framed();
+        const p = lit.preview;
+        try std.testing.expectApproxEqAbs(p.w * 4, p.h * 3, 0.01);
+        try std.testing.expectApproxEqAbs(l.preview.x + l.preview.w / 2, p.x + p.w / 2, 0.01);
+        try std.testing.expect(p.y > l.preview.y and p.y + p.h < l.preview.y + l.preview.h);
+        // At least 70% of the screen lights the face.
+        try std.testing.expect(p.w * p.h <= 0.3 * l.width * l.height);
+        // Focus and exposure still land where the finger does, and the buttons haven't moved.
+        const at = lit.inPreview(p.x + 0.25 * p.w, p.y + 0.75 * p.h).?;
+        try std.testing.expectApproxEqAbs(@as(f32, 0.25), at[0], 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.75), at[1], 1e-5);
+        try std.testing.expect(lit.inPreview(l.preview.x + 1, l.preview.y + 1) == null);
+        try std.testing.expectEqual(Button.light, lit.buttonAt(l.light_x, l.buttons_y).?);
+        try std.testing.expect(lit.onShutter(l.shutter_x, l.shutter_y));
+        const glass = lit.loupe(.{ 0.5, 0.5 }).box;
+        try std.testing.expect(glass.x >= p.x and glass.y + glass.h <= p.y + p.h);
+    }
+}
+
+test "the light button stays below a status bar or cutout" {
+    const l = Layout.of(1084, 2412, 375.0 / 160.0, .{ 126, 0 });
+    try std.testing.expectEqual(@as(f32, 542), l.light_x);
+    try std.testing.expect(l.buttonAt(l.light_x, l.buttons_y - l.button_r + 1) == .light);
+    try std.testing.expect(l.buttonAt(l.light_x, 120) == null);
 }

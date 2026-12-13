@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const low_light = @import("low_light.zig");
+const light = @import("light.zig");
 const c = @import("c");
 const log = @import("log.zig");
 const store = @import("store.zig");
@@ -48,7 +49,41 @@ pub const Controls = struct {
     awb: u8 = 1,
     /// Active RGB gains [R, B] (G = 1) when factory true-color mode is active (0 = default 4200K).
     wb_gains: [2]f32 = .{ 0, 0 },
+    /// What the lamp does (light.zig decides).
+    light: light.Request = .none,
 };
+
+/// How the lamp goes with one photo.
+pub const Fire = enum {
+    /// As the live picture has it: dark, or the torch on.
+    none,
+    /// The end of a flash run: the camera fires as it metered.
+    metered,
+    /// At its fixed power, with the exposure set by hand.
+    single,
+};
+
+/// Light for a photo that waits for it, as the camera reports it (read on the app's thread).
+pub const LightEvent = union(enum) {
+    frame: light.Shot.Frame,
+    /// A capture sequence ended.
+    ended: i32,
+};
+
+comptime {
+    // light.zig is tested on the PC, without the NDK: its states must be the NDK's.
+    for (.{
+        .{ light.Ae.searching, c.ACAMERA_CONTROL_AE_STATE_SEARCHING },
+        .{ light.Ae.converged, c.ACAMERA_CONTROL_AE_STATE_CONVERGED },
+        .{ light.Ae.locked, c.ACAMERA_CONTROL_AE_STATE_LOCKED },
+        .{ light.Ae.flash_required, c.ACAMERA_CONTROL_AE_STATE_FLASH_REQUIRED },
+        .{ light.Ae.precapture, c.ACAMERA_CONTROL_AE_STATE_PRECAPTURE },
+        .{ light.Af.passive_scan, c.ACAMERA_CONTROL_AF_STATE_PASSIVE_SCAN },
+        .{ light.Af.active_scan, c.ACAMERA_CONTROL_AF_STATE_ACTIVE_SCAN },
+        .{ light.Af.focused_locked, c.ACAMERA_CONTROL_AF_STATE_FOCUSED_LOCKED },
+        .{ light.Af.not_focused_locked, c.ACAMERA_CONTROL_AF_STATE_NOT_FOCUSED_LOCKED },
+    }) |pair| std.debug.assert(pair[0] == pair[1]);
+}
 
 /// The live picture's longest exposure: past this the photo uses what was asked, and the live
 /// picture shows the same brightness by raising its ISO instead (so it keeps moving).
@@ -66,6 +101,16 @@ pub const Status = struct {
     exposure_ns: i64 = 0,
     /// ISO and shutter from the same converged, focused capture result.
     alternative: u64 = 0,
+    /// Under automatic flash: 0 not judged yet, 1 bright enough, 2 too dark without the flash.
+    darkness: u8 = 0,
+
+    pub fn dark(self: *const Status) ?bool {
+        return switch (@atomicLoad(u8, &self.darkness, .monotonic)) {
+            1 => false,
+            2 => true,
+            else => null,
+        };
+    }
 
     pub fn alternativeExposure(self: *const Status) ?low_light.Exposure {
         const e: low_light.Exposure = @bitCast(@atomicLoad(u64, &self.alternative, .acquire));
@@ -152,6 +197,14 @@ pub const Camera = struct {
     repeating: ?*c.ACaptureRequest = null,
     controls: Controls = .{},
     status: Status = .{},
+    /// The lamp, and what stands in for it, on the open lens.
+    caps: light.Caps = .{},
+    /// A photo is waiting for light: live frames and sequence ends go to `events` (and ring).
+    watching: bool = false,
+    events: sync.Queue(LightEvent, 64) = .{},
+    /// Set when the device failed or was taken away, or the lamp didn't obey: the app closes the
+    /// camera, which always puts the lamp out.
+    lost: bool = false,
     /// The sensor's picture area, which focus and metering regions are given in.
     active: [4]i32 = .{ 0, 0, 4080, 3072 },
 
@@ -211,6 +264,7 @@ pub const Camera = struct {
     jpeg_listener: c.AImageReader_ImageListener = undefined,
     shot_cb: c.ACameraCaptureSession_captureCallbacks = undefined,
     repeat_cb: c.ACameraCaptureSession_captureCallbacks = undefined,
+    trigger_cb: c.ACameraCaptureSession_captureCallbacks = undefined,
 
     pub fn init() !Camera {
         return .{ .frames = try sync.Bell.open() };
@@ -291,7 +345,11 @@ pub const Camera = struct {
         if (self.manager == null) self.manager = c.ACameraManager_create();
         const id: [*:0]const u8 = if (self.front) "1" else "0";
         self.analogue_limit = 0;
+        self.caps = .{ .front = self.front };
+        self.watch(false);
+        self.found();
         @atomicStore(u64, &self.status.alternative, 0, .release);
+        self.forgetDarkness();
         self.readCharacteristics(id);
 
         try media(c.AImageReader_newWithUsage(preview_w, preview_h, c.AIMAGE_FORMAT_PRIVATE, c.AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 4, &self.preview));
@@ -342,11 +400,17 @@ pub const Camera = struct {
         self.shot_cb.onCaptureStarted = onShotStarted;
         self.shot_cb.onCaptureFailed = onShotFailed;
         self.shot_cb.onCaptureCompleted = onShotDone;
+        self.shot_cb.onCaptureSequenceCompleted = onSequenceDone;
+        self.shot_cb.onCaptureSequenceAborted = onSequenceAborted;
         self.repeat_cb = std.mem.zeroes(c.ACameraCaptureSession_captureCallbacks);
         self.repeat_cb.context = self;
         self.repeat_cb.onCaptureCompleted = onFrameDone;
+        self.trigger_cb = std.mem.zeroes(c.ACameraCaptureSession_captureCallbacks);
+        self.trigger_cb.context = self;
+        self.trigger_cb.onCaptureSequenceCompleted = onSequenceDone;
+        self.trigger_cb.onCaptureSequenceAborted = onSequenceAborted;
 
-        // Focus starts automatic each time the camera opens; exposure unlocked.
+        // Focus starts automatic each time the camera opens; exposure unlocked, the lamp dark.
         self.controls = .{};
         try self.repeat(self.repeating.?);
         log.info("camera: open in {d:.0} ms (device {d:.0} ms)", .{ log.ms(began, log.now()), log.ms(began, opened) });
@@ -354,11 +418,14 @@ pub const Camera = struct {
 
     /// Stops the sensor (while the gallery shows), keeping the camera open; `apply` restarts it.
     pub fn pause(self: *Camera) void {
+        self.extinguish();
         if (self.session) |s| _ = c.ACameraCaptureSession_stopRepeating(s);
     }
 
     /// Closes it all. The live frame the GPU holds must be given back first.
     pub fn close(self: *Camera) void {
+        self.extinguish();
+        self.watch(false);
         if (self.session) |s| {
             _ = c.ACameraCaptureSession_stopRepeating(s);
             c.ACameraCaptureSession_close(s);
@@ -413,9 +480,17 @@ pub const Camera = struct {
     /// Focus and exposure from now on; `trigger` starts a one-off autofocus (at a point) or
     /// stops one.
     pub fn apply(self: *Camera, controls: Controls, trigger: Trigger) void {
+        const was_lit = self.controls.light == .torch;
+        const req = self.repeating orelse {
+            self.controls = controls;
+            return;
+        };
+        if (was_lit and controls.light != .torch) self.extinguish();
         self.controls = controls;
-        const req = self.repeating orelse return;
-        self.repeat(req) catch return;
+        self.repeat(req) catch {
+            if (was_lit or controls.light == .torch) self.fail();
+            return;
+        };
         if (trigger == .none or !self.has_af) return;
         const once = c.ACaptureRequest_copy(req) orelse return;
         defer c.ACaptureRequest_free(once);
@@ -424,9 +499,79 @@ pub const Camera = struct {
         _ = c.ACameraCaptureSession_capture(self.session, null, 1, &reqs, null);
     }
 
+    /// The torch off, for certain: the live picture's request stops asking for it, and a single
+    /// capture carries that to the camera too, since a repeating request can be stopped before
+    /// it ever gets there. Does nothing unless the torch is on.
+    fn extinguish(self: *Camera) void {
+        if (self.controls.light != .torch) return;
+        self.controls.light = .none;
+        const req = self.repeating orelse return;
+        self.repeat(req) catch return self.fail();
+        var reqs = [1]?*c.ACaptureRequest{req};
+        if (c.ACameraCaptureSession_capture(self.session, null, 1, &reqs, null) != c.ACAMERA_OK) self.fail();
+    }
+
+    fn fail(self: *Camera) void {
+        log.err("camera: lost, closing it", .{});
+        @atomicStore(bool, &self.lost, true, .release);
+        self.frames.ring();
+    }
+
+    pub fn isLost(self: *const Camera) bool {
+        return @atomicLoad(bool, &self.lost, .acquire);
+    }
+
+    /// The app dealt with it.
+    pub fn found(self: *Camera) void {
+        @atomicStore(bool, &self.lost, false, .release);
+    }
+
+    /// Starts or stops passing on live frames' states, forgetting any from before.
+    pub fn watch(self: *Camera, on: bool) void {
+        @atomicStore(bool, &self.watching, on, .release);
+        while (self.events.pop() != null) {}
+    }
+
+    /// From the camera's threads: something a waiting photo needs to know. Dropped when the app
+    /// is far behind; a deadline covers that.
+    fn tell(self: *Camera, event: LightEvent) void {
+        if (!@atomicLoad(bool, &self.watching, .acquire)) return;
+        if (self.events.push(event)) self.frames.ring();
+    }
+
+    /// Judge again how dark it is (automatic flash was just chosen).
+    pub fn forgetDarkness(self: *Camera) void {
+        @atomicStore(u8, &self.status.darkness, 0, .monotonic);
+    }
+
+    /// Starts the camera's flash run: a short pre-flash it meters by. With `hold_focus` the lens
+    /// is focused and held, so the pre-flash can't send it searching. The sequence whose end
+    /// marks the start, or null if the camera refused.
+    pub fn startFlashRun(self: *Camera, hold_focus: bool) ?i32 {
+        const once = c.ACaptureRequest_copy(self.repeating orelse return null) orelse return null;
+        defer c.ACaptureRequest_free(once);
+        setU8(once, c.ACAMERA_CONTROL_AE_PRECAPTURE_TRIGGER, c.ACAMERA_CONTROL_AE_PRECAPTURE_TRIGGER_START) catch return null;
+        if (hold_focus) setU8(once, c.ACAMERA_CONTROL_AF_TRIGGER, c.ACAMERA_CONTROL_AF_TRIGGER_START) catch return null;
+        var reqs = [1]?*c.ACaptureRequest{once};
+        var seq: c_int = 0;
+        camera(c.ACameraCaptureSession_capture(self.session, &self.trigger_cb, 1, &reqs, &seq)) catch return null;
+        return seq;
+    }
+
+    /// Gives up a flash run that hasn't led to a photo.
+    pub fn cancelFlashRun(self: *Camera) void {
+        const once = c.ACaptureRequest_copy(self.repeating orelse return) orelse return;
+        defer c.ACaptureRequest_free(once);
+        setU8(once, c.ACAMERA_CONTROL_AE_PRECAPTURE_TRIGGER, c.ACAMERA_CONTROL_AE_PRECAPTURE_TRIGGER_CANCEL) catch return;
+        var reqs = [1]?*c.ACaptureRequest{once};
+        _ = c.ACameraCaptureSession_capture(self.session, null, 1, &reqs, null);
+    }
+
     /// Puts the controls into `req` and makes it the live picture's request.
     fn repeat(self: *Camera, req: *c.ACaptureRequest) !void {
         const none = [5]i32{ 0, 0, 0, 0, 0 };
+        if (self.caps.lamp)
+            try setU8(req, c.ACAMERA_FLASH_MODE, if (self.controls.light == .torch) c.ACAMERA_FLASH_MODE_TORCH else c.ACAMERA_FLASH_MODE_OFF);
         if (!self.has_af) {
             // Fixed focus: a tap still sets where exposure is measured.
             try setU8(req, c.ACAMERA_CONTROL_AF_MODE, c.ACAMERA_CONTROL_AF_MODE_OFF);
@@ -458,7 +603,12 @@ pub const Camera = struct {
             try setU8(req, c.ACAMERA_CONTROL_AWB_LOCK, if (self.controls.lock and self.controls.awb == 1) c.ACAMERA_CONTROL_AWB_LOCK_ON else c.ACAMERA_CONTROL_AWB_LOCK_OFF);
         switch (self.controls.exposure) {
             .auto => |steps| {
-                try setU8(req, c.ACAMERA_CONTROL_AE_MODE, c.ACAMERA_CONTROL_AE_MODE_ON);
+                try setU8(req, c.ACAMERA_CONTROL_AE_MODE, switch (self.controls.light) {
+                    .none, .torch => c.ACAMERA_CONTROL_AE_MODE_ON,
+                    .auto => c.ACAMERA_CONTROL_AE_MODE_ON_AUTO_FLASH,
+                    .always => c.ACAMERA_CONTROL_AE_MODE_ON_ALWAYS_FLASH,
+                    .external => c.ACAMERA_CONTROL_AE_MODE_ON_EXTERNAL_FLASH,
+                });
                 try setI32(req, c.ACAMERA_CONTROL_AE_EXPOSURE_COMPENSATION, steps);
             },
             .manual => |m| {
@@ -476,22 +626,23 @@ pub const Camera = struct {
             else
                 self.gainsForKelvin(4200);
             try setU8Raw(req, c.ACAMERA_CONTROL_AWB_MODE, c.ACAMERA_CONTROL_AWB_MODE_OFF);
-            const gains = [4]f32{ wb[0], 1.0, 1.0, wb[1] };
-            const ok = blk: {
-                setU8(req, c.ACAMERA_COLOR_CORRECTION_MODE, c.ACAMERA_COLOR_CORRECTION_MODE_TRANSFORM_MATRIX) catch break :blk false;
-                if (c.ACaptureRequest_setEntry_float(req, c.ACAMERA_COLOR_CORRECTION_GAINS, 4, &gains) != c.ACAMERA_OK) break :blk false;
-                setCcm(req, self.ccmForGains(wb)) catch break :blk false;
-                break :blk true;
-            };
-            if (!ok and !self.ccm_warned) {
+            self.setGains(req, wb) catch if (!self.ccm_warned) {
                 self.ccm_warned = true;
                 log.warn("camera: failed to set colour-correction matrix/gains", .{});
-            }
+            };
         } else {
             try setU8Raw(req, c.ACAMERA_CONTROL_AWB_MODE, self.controls.awb);
         }
         var reqs = [1]?*c.ACaptureRequest{req};
         try camera(c.ACameraCaptureSession_setRepeatingRequest(self.session, &self.repeat_cb, 1, &reqs, null));
+    }
+
+    /// The calibrated colour matrix and [R, B] gains for `wb`.
+    fn setGains(self: *const Camera, req: *c.ACaptureRequest, wb: [2]f32) !void {
+        const gains = [4]f32{ wb[0], 1.0, 1.0, wb[1] };
+        try setU8(req, c.ACAMERA_COLOR_CORRECTION_MODE, c.ACAMERA_COLOR_CORRECTION_MODE_TRANSFORM_MATRIX);
+        try camera(c.ACaptureRequest_setEntry_float(req, c.ACAMERA_COLOR_CORRECTION_GAINS, 4, &gains));
+        try setCcm(req, self.ccmForGains(wb));
     }
 
     /// A metering region around a point of the picture as on screen, in sensor coordinates.
@@ -519,28 +670,43 @@ pub const Camera = struct {
         };
     }
 
-    /// Takes a photo, `turn` degrees clockwise being how the phone is held (0 upright). False if
-    /// the camera isn't ready. It's the live picture's request (so focus and exposure are just
-    /// as they look) sent to the photo output, with the phone's processing off.
-    pub fn shoot(self: *Camera, turn: i32, alternative: ?low_light.Exposure) bool {
+    /// One photo.
+    pub const Take = struct {
+        /// Degrees clockwise the phone is held (0 upright).
+        turn: i32,
+        /// A better exposure for a steady, dim scene (low_light.zig).
+        alternative: ?low_light.Exposure = null,
+        fire: Fire = .none,
+        /// [R, B] gains for the photo alone, where the flash lights it and not the live picture.
+        wb: ?[2]f32 = null,
+    };
+
+    /// Takes a photo; its capture sequence, or null if the camera isn't ready. It's the live
+    /// picture's request (so focus and exposure are just as they look) sent to the photo output,
+    /// with the phone's processing off.
+    pub fn shoot(self: *Camera, take: Take) ?i32 {
         // If the device rejects the optional manual request, submit the normal
-        // one. submit returns false only before the camera has accepted a shot.
-        if (alternative) |e| {
-            if (self.submit(turn, e)) return true;
+        // one. submit returns null only before the camera has accepted a shot.
+        if (take.alternative != null) {
+            if (self.submit(take)) |seq| return seq;
         }
-        return self.submit(turn, null);
+        var plain = take;
+        plain.alternative = null;
+        return self.submit(plain);
     }
 
-    fn submit(self: *Camera, turn: i32, alternative: ?low_light.Exposure) bool {
-        const session = self.session orelse return false;
-        const shot = c.ACaptureRequest_copy(self.repeating orelse return false) orelse return false;
+    fn submit(self: *Camera, take: Take) ?i32 {
+        const session = self.session orelse return null;
+        const turn = take.turn;
+        const alternative = take.alternative;
+        const shot = c.ACaptureRequest_copy(self.repeating orelse return null) orelse return null;
         defer c.ACaptureRequest_free(shot);
         // The front camera faces the other way, so turning the phone turns its picture back.
         const upright = if (self.front) @mod(self.orientation - turn, 360) else @mod(self.orientation + turn, 360);
-        stillSettings(shot, self.preview_target, self.jpeg_target, upright) catch return false;
+        stillSettings(shot, self.preview_target, self.jpeg_target, upright) catch return null;
         self.applyNoProcessing(shot);
         if (self.raw_target) |t| {
-            camera(c.ACaptureRequest_addTarget(shot, t)) catch return false;
+            camera(c.ACaptureRequest_addTarget(shot, t)) catch return null;
             // For the DNG: the lens's shading, so raw editors can even out the corners.
             setU8(shot, c.ACAMERA_STATISTICS_LENS_SHADING_MAP_MODE, c.ACAMERA_STATISTICS_LENS_SHADING_MAP_MODE_ON) catch {};
         }
@@ -554,32 +720,39 @@ pub const Camera = struct {
             self.controls.exposure;
         switch (exposure) {
             .manual => |m| {
-                if (alternative != null) setU8(shot, c.ACAMERA_CONTROL_AE_MODE, c.ACAMERA_CONTROL_AE_MODE_OFF) catch return false;
+                if (alternative != null) setU8(shot, c.ACAMERA_CONTROL_AE_MODE, c.ACAMERA_CONTROL_AE_MODE_OFF) catch return null;
                 setU8(shot, c.ACAMERA_CONTROL_CAPTURE_INTENT, c.ACAMERA_CONTROL_CAPTURE_INTENT_MANUAL) catch {};
-                setI64(shot, c.ACAMERA_SENSOR_EXPOSURE_TIME, m.ns) catch return false;
-                setI32(shot, c.ACAMERA_SENSOR_SENSITIVITY, m.iso) catch return false;
-                setI64(shot, c.ACAMERA_SENSOR_FRAME_DURATION, @max(m.ns, frame_ns)) catch return false;
+                setI64(shot, c.ACAMERA_SENSOR_EXPOSURE_TIME, m.ns) catch return null;
+                setI32(shot, c.ACAMERA_SENSOR_SENSITIVITY, m.iso) catch return null;
+                setI64(shot, c.ACAMERA_SENSOR_FRAME_DURATION, @max(m.ns, frame_ns)) catch return null;
             },
             .auto => {},
         }
+        switch (take.fire) {
+            .none => {},
+            // The camera fires its metered flash only for this intent.
+            .metered => setU8(shot, c.ACAMERA_CONTROL_CAPTURE_INTENT, c.ACAMERA_CONTROL_CAPTURE_INTENT_STILL_CAPTURE) catch return null,
+            .single => setU8(shot, c.ACAMERA_FLASH_MODE, c.ACAMERA_FLASH_MODE_SINGLE) catch return null,
+        }
+        if (self.hasTrueColor()) if (take.wb) |wb| self.setGains(shot, wb) catch return null;
         const active_wb = if (self.hasTrueColor())
-            (if (self.controls.wb_gains[0] > 0 and self.controls.wb_gains[1] > 0) self.controls.wb_gains else self.gainsForKelvin(4200))
+            take.wb orelse (if (self.controls.wb_gains[0] > 0 and self.controls.wb_gains[1] > 0) self.controls.wb_gains else self.gainsForKelvin(4200))
         else
             [2]f32{ 0, 0 };
         const press: Press = .{ .at = log.now(), .boot_ns = bootNs(), .wall_ms = store.wallMs(), .upright = upright, .wb_gains = active_wb };
-        if (!self.presses.push(press)) return false;
+        if (!self.presses.push(press)) return null;
         if (self.raw_target != null and !self.raw_presses.push(press)) {
             _ = self.presses.popNewest();
-            return false;
+            return null;
         }
         var reqs = [1]?*c.ACaptureRequest{shot};
         var seq: c_int = 0;
         if (c.ACameraCaptureSession_capture(session, &self.shot_cb, 1, &reqs, &seq) != c.ACAMERA_OK) {
             _ = self.presses.popNewest();
             if (self.raw_target != null) _ = self.raw_presses.popNewest();
-            return false;
+            return null;
         }
-        return true;
+        return seq;
     }
 
     /// Disables ISP sharpening, noise smoothing, effects, scene modes, EIS, and ZSL on both
@@ -603,6 +776,11 @@ pub const Camera = struct {
             self.orientation = entry.data.i32[0];
         if (c.ACameraMetadata_getConstEntry(chars, c.ACAMERA_SENSOR_INFO_ACTIVE_ARRAY_SIZE, &entry) == c.ACAMERA_OK and entry.count >= 4)
             self.active = entry.data.i32[0..4].*;
+        if (c.ACameraMetadata_getConstEntry(chars, c.ACAMERA_FLASH_INFO_AVAILABLE, &entry) == c.ACAMERA_OK and entry.count > 0)
+            self.caps.lamp = entry.data.u8[0] == c.ACAMERA_FLASH_INFO_AVAILABLE_TRUE;
+        self.caps.auto_flash = self.caps.lamp and hasU8(chars, c.ACAMERA_CONTROL_AE_AVAILABLE_MODES, c.ACAMERA_CONTROL_AE_MODE_ON_AUTO_FLASH);
+        self.caps.always_flash = self.caps.lamp and hasU8(chars, c.ACAMERA_CONTROL_AE_AVAILABLE_MODES, c.ACAMERA_CONTROL_AE_MODE_ON_ALWAYS_FLASH);
+        self.caps.external = hasU8(chars, c.ACAMERA_CONTROL_AE_AVAILABLE_MODES, c.ACAMERA_CONTROL_AE_MODE_ON_EXTERNAL_FLASH);
         self.has_af = false;
         if (c.ACameraMetadata_getConstEntry(chars, c.ACAMERA_CONTROL_AF_AVAILABLE_MODES, &entry) == c.ACAMERA_OK)
             for (entry.data.u8[0..entry.count]) |m| if (m == c.ACAMERA_CONTROL_AF_MODE_AUTO) {
@@ -739,6 +917,7 @@ pub const Camera = struct {
             self.orientation,    self.has_af,        self.has_ois,       self.has_nr_off, self.has_edge_off,
             self.has_true_color,
         });
+        log.info("camera {s}: lamp {}, auto flash {}, always flash {}, external light {}", .{ id, self.caps.lamp, self.caps.auto_flash, self.caps.always_flash, self.caps.external });
     }
 };
 
@@ -963,6 +1142,17 @@ fn bootNs() i64 {
     return @as(i64, ts.sec) * std.time.ns_per_s + @as(i64, ts.nsec);
 }
 
+fn onSequenceDone(context: ?*anyopaque, session: ?*c.ACameraCaptureSession, sequence: c_int, frame: i64) callconv(.c) void {
+    _ = session;
+    _ = frame;
+    self_of(context).tell(.{ .ended = sequence });
+}
+
+fn onSequenceAborted(context: ?*anyopaque, session: ?*c.ACameraCaptureSession, sequence: c_int) callconv(.c) void {
+    _ = session;
+    self_of(context).tell(.{ .ended = sequence });
+}
+
 fn self_of(context: ?*anyopaque) *Camera {
     return @ptrCast(@alignCast(context.?));
 }
@@ -982,15 +1172,29 @@ fn onFrameDone(context: ?*anyopaque, session: ?*c.ACameraCaptureSession, request
     var entry: c.ACameraMetadata_const_entry = undefined;
     var focused = false;
     var converged = false;
+    var af_state: u8 = 0;
+    var ae_state: u8 = 0;
     if (c.ACameraMetadata_getConstEntry(result, c.ACAMERA_CONTROL_AF_STATE, &entry) == c.ACAMERA_OK and entry.count > 0) {
         const af = entry.data.u8[0];
+        af_state = af;
         focused = af == c.ACAMERA_CONTROL_AF_STATE_PASSIVE_FOCUSED or af == c.ACAMERA_CONTROL_AF_STATE_FOCUSED_LOCKED;
         @atomicStore(u8, &status.af_state, af, .monotonic);
     }
     if (c.ACameraMetadata_getConstEntry(result, c.ACAMERA_CONTROL_AE_STATE, &entry) == c.ACAMERA_OK and entry.count > 0) {
-        converged = entry.data.u8[0] == c.ACAMERA_CONTROL_AE_STATE_CONVERGED;
-        @atomicStore(u8, &status.ae_state, entry.data.u8[0], .monotonic);
+        ae_state = entry.data.u8[0];
+        converged = ae_state == c.ACAMERA_CONTROL_AE_STATE_CONVERGED;
+        @atomicStore(u8, &status.ae_state, ae_state, .monotonic);
     }
+    // Only automatic flash judges whether the scene needs it; other modes' states don't say.
+    if (c.ACameraMetadata_getConstEntry(result, c.ACAMERA_CONTROL_AE_MODE, &entry) == c.ACAMERA_OK and entry.count > 0 and
+        entry.data.u8[0] == c.ACAMERA_CONTROL_AE_MODE_ON_AUTO_FLASH)
+    {
+        if (converged) @atomicStore(u8, &status.darkness, 1, .monotonic);
+        if (ae_state == c.ACAMERA_CONTROL_AE_STATE_FLASH_REQUIRED) @atomicStore(u8, &status.darkness, 2, .monotonic);
+    }
+    const torch = c.ACameraMetadata_getConstEntry(result, c.ACAMERA_FLASH_MODE, &entry) == c.ACAMERA_OK and entry.count > 0 and
+        entry.data.u8[0] == c.ACAMERA_FLASH_MODE_TORCH;
+    self.tell(.{ .frame = .{ .ae = ae_state, .af = af_state, .torch = torch } });
     if (c.ACameraMetadata_getConstEntry(result, c.ACAMERA_LENS_FOCUS_DISTANCE, &entry) == c.ACAMERA_OK and entry.count > 0)
         @atomicStore(u32, &status.focus_bits, @bitCast(entry.data.f[0]), .monotonic);
     var iso: i32 = 0;
@@ -1178,15 +1382,15 @@ fn onShotFailed(context: ?*anyopaque, session: ?*c.ACameraCaptureSession, reques
 }
 
 fn onDisconnected(context: ?*anyopaque, device: ?*c.ACameraDevice) callconv(.c) void {
-    _ = context;
     _ = device;
     log.warn("camera: disconnected (another app took it?)", .{});
+    self_of(context).fail();
 }
 
 fn onError(context: ?*anyopaque, device: ?*c.ACameraDevice, err: c_int) callconv(.c) void {
-    _ = context;
     _ = device;
     log.err("camera: device error {d}", .{err});
+    self_of(context).fail();
 }
 
 fn onSessionClosed(context: ?*anyopaque, session: ?*c.ACameraCaptureSession) callconv(.c) void {

@@ -54,6 +54,25 @@ pub const Glue = struct {
     /// Initial screen pixels per density-independent pixel.
     density: f32 = 1,
     created_at: u64,
+    /// The screen as a light: what the app's thread asks for, and what the window was last told.
+    /// Only the main thread may tell it, so `screen` rings on the main thread's looper.
+    bright: std.atomic.Value(bool) = .init(false),
+    is_bright: bool = false,
+    screen: ?sync.Bell = null,
+
+    /// From the app's thread: full brightness while the screen is the light, or the phone's own.
+    pub fn brighten(self: *Glue, on: bool) void {
+        if (self.bright.swap(on, .acq_rel) == on) return;
+        if (self.screen) |bell| bell.ring();
+    }
+
+    /// On the main thread.
+    pub fn applyBrightness(self: *Glue) void {
+        const on = self.bright.load(.acquire);
+        if (on == self.is_bright) return;
+        self.is_bright = on;
+        jni.brightWindow(.{ .e = self.activity.*.env }, self.activity.*.clazz, on) catch log.warn("main: the window's brightness didn't change", .{});
+    }
 
     fn post(self: *Glue, event: Event, wait: bool) void {
         if (!self.events.push(event)) {
@@ -94,6 +113,9 @@ export fn ANativeActivity_onCreate(activity: [*c]c.ANativeActivity, saved: ?*any
     cb.*.onInputQueueDestroyed = onInputDestroyed;
 
     c.ANativeActivity_setWindowFlags(activity, c.AWINDOW_FLAG_KEEP_SCREEN_ON | c.AWINDOW_FLAG_FULLSCREEN, 0);
+    if (c.ALooper_forThread()) |looper| if (sync.Bell.open()) |screen| {
+        if (c.ALooper_addFd(looper, screen.fd, c.ALOOPER_POLL_CALLBACK, c.ALOOPER_EVENT_INPUT, onScreen, glue) == 1) glue.screen = screen else screen.close();
+    } else |_| {};
     const env = jni.Env{ .e = activity.*.env };
     store.start(env, activity.*.vm, activity.*.clazz);
     library.start(env, activity.*.vm);
@@ -110,6 +132,16 @@ fn density(activity: [*c]c.ANativeActivity) f32 {
     c.AConfiguration_fromAssetManager(config, activity.*.assetManager);
     const dpi = c.AConfiguration_getDensity(config);
     return if (dpi > 0) @as(f32, @floatFromInt(dpi)) / 160.0 else 1;
+}
+
+/// The app's thread wants the window brighter, or no longer.
+fn onScreen(fd: c_int, events: c_int, data: ?*anyopaque) callconv(.c) c_int {
+    _ = fd;
+    _ = events;
+    const glue: *Glue = @ptrCast(@alignCast(data.?));
+    _ = glue.screen.?.take();
+    glue.applyBrightness();
+    return 1;
 }
 
 fn glueOf(activity: [*c]c.ANativeActivity) *Glue {
@@ -130,13 +162,21 @@ fn onResume(activity: [*c]c.ANativeActivity) callconv(.c) void {
 
 fn onPause(activity: [*c]c.ANativeActivity) callconv(.c) void {
     // Waits, so the camera is free for other apps when this returns.
-    glueOf(activity).post(.paused, true);
+    const glue = glueOf(activity);
+    glue.post(.paused, true);
+    // The app's thread has put its lights out by now: give the brightness back without waiting
+    // for the looper.
+    glue.applyBrightness();
 }
 
 fn onDestroy(activity: [*c]c.ANativeActivity) callconv(.c) void {
     const glue = glueOf(activity);
     glue.post(.destroy, true);
     if (glue.thread) |t| t.join();
+    if (glue.screen) |screen| {
+        _ = c.ALooper_removeFd(c.ALooper_forThread(), screen.fd);
+        screen.close();
+    }
     glue.bell.close();
     activity.*.instance = null;
     std.heap.c_allocator.destroy(glue);

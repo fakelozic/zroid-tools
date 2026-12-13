@@ -167,6 +167,22 @@ fn hideBars(env: Env, activity: c.jobject) Error!void {
     try env.callVoid(controller, try env.method(controller_class, "hide", "(I)V"), &.{int(status_bars)});
 }
 
+/// This window's brightness while it is in front: full, or the phone's own again. It's a wish of
+/// the window, so the brightness setting is never touched and Android drops it with the window.
+pub fn brightWindow(env: Env, activity: c.jobject, full: bool) Error!void {
+    try env.push(8);
+    defer env.pop();
+    const window = try env.callObject(activity, try env.method(env.classOf(activity), "getWindow", "()Landroid/view/Window;"), &.{}) orelse return error.Java;
+    const window_class = env.classOf(window);
+    const wishes = try env.callObject(window, try env.method(window_class, "getAttributes", "()Landroid/view/WindowManager$LayoutParams;"), &.{}) orelse return error.Java;
+    const field = env.t().GetFieldID.?(env.e, env.classOf(wishes), "screenBrightness", "F");
+    try env.check();
+    // BRIGHTNESS_OVERRIDE_FULL, BRIGHTNESS_OVERRIDE_NONE
+    env.t().SetFloatField.?(env.e, wishes, field, if (full) 1.0 else -1.0);
+    try env.check();
+    try env.callVoid(window, try env.method(window_class, "setAttributes", "(Landroid/view/WindowManager$LayoutParams;)V"), &.{ref(wishes)});
+}
+
 // ---------------------------------------------------------------------------------------------
 // The camera permission, asked on the main thread (the one the activity's callbacks run on).
 

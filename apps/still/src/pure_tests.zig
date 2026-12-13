@@ -3,7 +3,9 @@
 test {
     _ = @import("dng.zig");
     _ = @import("layout.zig");
+    _ = @import("light.zig");
     _ = @import("low_light.zig");
     _ = @import("shutter.zig");
     _ = @import("text_bake.zig");
+    _ = @import("work_queue.zig");
 }

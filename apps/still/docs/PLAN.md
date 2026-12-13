@@ -2,6 +2,15 @@
 
 ## Status
 
+**Flash, torch and screen light (2026-12-13)**, built but not yet seen on a phone.
+- How it works is in the [README](../README.md#flash-and-light). The app's thread and camera code
+  run against a pretend phone in `zig build test-still`; that can't judge real light.
+- On the Phone (2a), the camera service lists a lamp with automatic and always-on flash for the
+  back camera, and no lamp for the front one.
+- To check by hand: exposure and focus of a flash photo near and far, in the dark and against the
+  light; its 5500 K colour; a selfie lit by the white screen, and whether 0.4 s is long enough for
+  the display to reach full brightness; that the torch and the brightness go back on leaving.
+
 **Viewfinder and self-timer (2026-12-12)**
 - Still uses the shared Android kit to find the space occupied by system bars and the camera
   cutout. The viewfinder, controls and gallery follow changes in window size and density.

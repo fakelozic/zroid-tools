@@ -9,6 +9,7 @@ const jni = @import("jni.zig");
 const log = @import("log.zig");
 const store = @import("store.zig");
 const sync = @import("zui").os.sync;
+const WorkQueue = @import("work_queue.zig").WorkQueue;
 const linux = std.os.linux;
 
 pub const Photo = struct {
@@ -42,9 +43,8 @@ pub const Decoded = struct {
     pixels: []u8,
 };
 
-var wants: sync.Queue(Want, 128) = .{};
+var wants: WorkQueue(Want, 128) = .{};
 var results: sync.Queue(Decoded, 64) = .{};
-var wake: sync.Bell = undefined;
 /// Rings when decoded photos are waiting (the app's looper watches it).
 pub var ready: sync.Bell = undefined;
 var started = false;
@@ -62,7 +62,6 @@ pub fn start(env: jni.Env, java_vm: [*c]c.JavaVM) void {
         log.err("library: can't reach the photo library", .{});
         return;
     };
-    wake = sync.Bell.open() catch return;
     ready = sync.Bell.open() catch return;
     vm = java_vm;
     _ = std.Thread.spawn(.{}, run, .{}) catch return;
@@ -84,7 +83,7 @@ pub fn isStarted() bool {
 /// Asks for a photo decoded (answered through `ready` and `take`).
 pub fn want(id: i64, size: Size) void {
     if (!started) return;
-    if (wants.push(.{ .id = id, .size = size })) wake.ring();
+    _ = wants.push(.{ .id = id, .size = size });
 }
 
 /// Hands over a decoded photo (from the saver too: a new photo's thumbnail).
@@ -103,16 +102,14 @@ pub fn take() ?Decoded {
 fn run() void {
     const env = jni.attach(vm) catch return;
     while (true) {
-        wake.wait();
-        while (wants.pop()) |w| {
-            const fd = openFd(env, w.id, "r") catch continue;
-            defer _ = linux.close(fd);
-            const d = decode(.{ .fd = fd }, w.id, w.size) catch |e| {
-                log.warn("library: photo {d} didn't decode: {t}", .{ w.id, e });
-                continue;
-            };
-            give(d);
-        }
+        const w = wants.take();
+        const fd = openFd(env, w.id, "r") catch continue;
+        defer _ = linux.close(fd);
+        const d = decode(.{ .fd = fd }, w.id, w.size) catch |e| {
+            log.warn("library: photo {d} didn't decode: {t}", .{ w.id, e });
+            continue;
+        };
+        give(d);
     }
 }
 

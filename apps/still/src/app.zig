@@ -23,11 +23,13 @@ const gallery_mod = @import("gallery.zig");
 const Gallery = gallery_mod.Gallery;
 const library = @import("library.zig");
 const shutter = @import("shutter.zig");
-const Layout = @import("layout.zig").Layout;
+const light = @import("light.zig");
+const layout_mod = @import("layout.zig");
+const Layout = layout_mod.Layout;
 
-const id_events = 1;
-const id_input = 2;
-const id_frames = 3;
+pub const id_events = 1;
+pub const id_input = 2;
+pub const id_frames = 3;
 const id_sensor = 4;
 const id_library = 5;
 
@@ -75,8 +77,17 @@ const Ring = struct {
 
 const long_press_ns = 450 * std.time.ns_per_ms;
 const loupe_ns = 1500 * std.time.ns_per_ms;
+const hint_ns = 1600 * std.time.ns_per_ms;
 
-const App = struct {
+/// The flash's colour, for a photo it lights: daylight, as phone lamps are.
+const flash_kelvin = 5500;
+/// How long a locked exposure may take to settle again after a flash photo.
+const relock_ns = 1500 * std.time.ns_per_ms;
+
+/// The app's own metering, kept while a light changes the scene for a while.
+const Meter = struct { wb: [2]f32, iso: i32, ns: i64 };
+
+pub const App = struct {
     glue: *main.Glue,
     looper: *c.ALooper,
     gpu: Gpu = .{},
@@ -94,6 +105,19 @@ const App = struct {
     timer: shutter.Timer = .{},
     /// Consume the matching Back release after cancelling on key down.
     timer_back: bool = false,
+    /// The extra light chosen for the open lens. Never remembered: off when the app starts, comes
+    /// back or changes lens.
+    light: light.Mode = .off,
+    /// A photo waiting for its light, or being exposed in it.
+    shot: light.Shot = .{},
+    /// What a change of light says, until when.
+    hint_until: u64 = 0,
+    /// The metering from before the light came on.
+    unlit: ?Meter = null,
+    /// A locked exposure let go for a flash photo, and when it's locked again at the latest.
+    unlocked: bool = false,
+    relock_by: u64 = 0,
+    /// The picture dims until then: a photo was taken. (Nothing to do with the lamp.)
     flash_until: u64 = 0,
     first_frame_shown: bool = false,
     /// The accelerometer, for which way up the phone is held.
@@ -160,14 +184,22 @@ const App = struct {
 
     fn relayout(self: *App) void {
         self.cancelInput();
-        self.layout = Layout.of(self.gpu.width, self.gpu.height, self.density, self.insets);
+        self.place();
         const p = self.layout.preview;
         log.info("viewfinder: {d:.0}x{d:.0}, toolbar y {d:.0}, shutter y {d:.0}", .{ p.w, p.h, self.layout.buttons_y, self.layout.shutter_y });
+        if (self.gallery.view != .closed) self.gallery.resize(self.layout);
+    }
+
+    /// Where everything goes: the picture is smaller while the screen lights the subject.
+    fn place(self: *App) void {
+        self.layout = Layout.of(self.gpu.width, self.gpu.height, self.density, self.insets);
+        if (self.screenLit()) self.layout = self.layout.framed();
+        const p = self.layout.preview;
         if (self.ring) |*r| {
             r.x = p.x + r.p[0] * p.w;
             r.y = p.y + r.p[1] * p.h;
         }
-        if (self.gallery.view != .closed) self.gallery.resize(self.layout);
+        self.dirty = true;
     }
 
     fn handle(self: *App, event: main.Event) void {
@@ -190,6 +222,7 @@ const App = struct {
             },
             .window_destroyed => {
                 self.cancelInput();
+                self.lightsOut();
                 self.gpu.dropFrames();
                 self.gpu.detach();
             },
@@ -231,6 +264,7 @@ const App = struct {
                 self.timer = .{};
                 self.listen(false);
                 self.closeCamera();
+                self.light = .off;
             },
             .destroy => {
                 self.closeCamera();
@@ -311,8 +345,10 @@ const App = struct {
         if (kelvin) |k| self.balance = controls.nearestWb(k);
         opened catch |e| {
             log.err("app: camera didn't open: {t}", .{e});
+            self.light = .off;
             return;
         };
+        if (!self.camera.caps.offers(self.light)) self.light = .off;
         // Settings made on the other camera may be past this one's limits.
         if (self.iso) |v| self.iso = std.math.clamp(v, camera_mod.iso_range[0], camera_mod.iso_range[1]);
         if (self.shutter_ns) |v| self.shutter_ns = std.math.clamp(v, camera_mod.exposure_range[0], camera_mod.exposure_range[1]);
@@ -332,6 +368,7 @@ const App = struct {
 
     fn closeCamera(self: *App) void {
         self.cancelInput();
+        self.lightsOut();
         // The GPU's hold on camera buffers goes first, then the camera.
         self.gpu.dropFrames();
         self.camera.close();
@@ -344,6 +381,17 @@ const App = struct {
 
     fn handleFrames(self: *App) void {
         _ = self.camera.frames.take();
+        if (self.camera.isLost()) {
+            // Closing it is also what surely puts the lamp out.
+            self.closeCamera();
+            self.light = .off;
+            self.camera.found();
+            return;
+        }
+        while (self.camera.events.pop()) |event| switch (event) {
+            .frame => |f| self.shot.observe(f, log.now()),
+            .ended => |sequence| self.shot.ended(sequence),
+        };
         const image = self.camera.latest() orelse return;
         if (!self.gpu.hasFrame()) self.since("first camera frame");
         // A late preview frame must not restart metering behind the gallery.
@@ -352,16 +400,20 @@ const App = struct {
             return;
         }
         self.gpu.setFrame(image);
-        self.dirty = true;
+        // Nothing to draw while the screen is all white.
+        if (!self.shot.fillsScreen()) self.dirty = true;
         self.frames_seen +%= 1;
         if (self.meter_wait > 0) {
             self.meter_wait -= 1;
             return;
         }
+        // A flash run's frames are lit on and off: nothing to learn from them.
+        if (self.shot.active() and (self.shot.plan == .precapture or self.shot.phase == .exposing)) return;
         const need_ae = self.iso != null or self.shutter_ns != null;
-        const locked = if (self.ring) |r| r.locked else false;
+        // A light for the photo lets the lock go: it was made without that light.
+        const locked = if (self.ring) |r| r.locked and !self.shot.active() else false;
         // Spot exposure steers the camera's own AE: wait for it to land before judging again.
-        const need_spot = self.ring != null and !locked and !need_ae and !self.camera.status.aeSettling();
+        const need_spot = self.ring != null and !locked and !need_ae and !self.shot.active() and !self.camera.status.aeSettling();
         const need_wb = self.camera.hasTrueColor() and self.balance == null and !locked;
         const period: u32 = if ((need_wb and self.wb_frames < 8) or need_spot) 2 else 4;
         if ((need_ae or need_spot or need_wb) and self.frames_seen % period == 0) self.meter(need_ae, need_spot, need_wb);
@@ -385,6 +437,8 @@ const App = struct {
             const target = std.math.pow(f32, 0.46, gamma) * std.math.pow(f32, 2, self.ev - 0.33);
             const now = @max(std.math.pow(f32, m.luma, gamma), 1e-4);
             const off = std.math.log2(target / now);
+            const was = .{ self.auto_iso, self.auto_ns };
+            defer self.shot.metered(@abs(off) < 0.25 or std.meta.eql(was, .{ self.auto_iso, self.auto_ns }), log.now());
             if (self.iso != null and self.shutter_ns != null) {
                 self.meter_ev = -off;
             } else if (@abs(off) >= 0.12) {
@@ -419,6 +473,8 @@ const App = struct {
             }
         }
 
+        // A photo waiting in its own light goes straight to that light's balance.
+        const at_once = self.shot.wantsBalance(log.now());
         if (need_wb and m.wb_weight > 0.05 and m.r > 1e-4 and m.g > 1e-4 and m.b > 1e-4) {
             self.wb_frames +|= 1;
             // Compute target WB in daylight-referenced space (immune to feedback runaway on
@@ -442,17 +498,21 @@ const App = struct {
                 d65[0] * @exp(adapt_tint + adapt_temp),
                 d65[1] * @exp(adapt_tint - adapt_temp),
             });
-            const step: f32 = if (self.wb_frames <= 8) 0.28 else 0.20;
+            const step: f32 = if (at_once) 1 else if (self.wb_frames <= 8) 0.28 else 0.20;
             const next = .{
                 self.auto_wb[0] * std.math.pow(f32, tgt[0] / @max(self.auto_wb[0], 0.1), step),
                 self.auto_wb[1] * std.math.pow(f32, tgt[1] / @max(self.auto_wb[1], 0.1), step),
             };
             if (@abs(next[0] - self.auto_wb[0]) > 0.008 or @abs(next[1] - self.auto_wb[1]) > 0.008) {
                 self.auto_wb = next;
-                self.saved_wb[if (self.camera.front) 1 else 0] = next;
+                // Passing light isn't how the place looks.
+                if (self.unlit == null) self.saved_wb[if (self.camera.front) 1 else 0] = next;
                 changed = true;
             }
         }
+
+        // Also with nothing to measure by, such as a black picture.
+        if (at_once) self.shot.balanced();
 
         if (changed) {
             self.settle();
@@ -474,8 +534,9 @@ const App = struct {
             out.focus = .{ .manual = focus.diopters(self.dial_p) };
         } else if (self.ring) |r| {
             out.focus = .{ .point = r.p };
-            out.lock = r.locked;
+            out.lock = r.locked and !self.unlocked;
         }
+        out.light = light.request(self.light, self.camera.caps, self.metering(), if (self.shot.active()) self.shot.plan else null);
         // Subtle -1/3 EV headroom in Auto AE keeps bright lamps/LEDs from clipping to flat white.
         out.exposure = if (self.iso == null and self.shutter_ns == null)
             .{ .auto = camera_mod.evSteps(self.ev + self.tap_ev - 0.33) }
@@ -491,6 +552,69 @@ const App = struct {
     fn send(self: *App, trigger: Camera.Trigger) void {
         self.camera.apply(self.controlsNow(), trigger);
         self.dirty = true;
+    }
+
+    /// Who sets the exposure now.
+    fn metering(self: *const App) light.Metering {
+        if (self.iso == null and self.shutter_ns == null) return .camera;
+        return if (self.iso != null and self.shutter_ns != null) .fixed else .app;
+    }
+
+    /// The screen is a steady light: white, round a smaller picture.
+    fn screenLit(self: *const App) bool {
+        return self.light == .steady and self.camera.caps.screen();
+    }
+
+    /// The window is as bright as the light on it asks, and only then.
+    fn brighten(self: *App) void {
+        self.glue.brighten(self.resumed and (self.screenLit() or self.shot.fillsScreen()));
+    }
+
+    /// A light is about to change the scene: keep the metering for afterwards, and find the new
+    /// light's white balance quickly.
+    fn keepMeter(self: *App) void {
+        if (self.unlit == null) self.unlit = .{ .wb = self.auto_wb, .iso = self.auto_iso, .ns = self.auto_ns };
+        self.wb_frames = 0;
+    }
+
+    fn giveMeterBack(self: *App) void {
+        const was = self.unlit orelse return;
+        self.unlit = null;
+        self.auto_wb = was.wb;
+        self.auto_iso = was.iso;
+        self.auto_ns = was.ns;
+    }
+
+    /// The light button: the lens's next mode, or off at once while a photo is being lit.
+    fn pressLight(self: *App) void {
+        const caps = self.camera.caps;
+        const mode: light.Mode = if (self.shot.active()) .off else light.cycle(self.light, caps, self.metering());
+        self.stopShot();
+        self.timer.cancel();
+        const was_steady = self.light == .steady;
+        self.light = mode;
+        if (mode == .steady) self.keepMeter() else if (was_steady) self.giveMeterBack();
+        if (mode == .auto) self.camera.forgetDarkness();
+        self.place();
+        self.brighten();
+        self.settle();
+        self.send(.none);
+        self.hint_until = log.now() + hint_ns;
+        log.info("light: {t}", .{mode});
+        self.feel(jni.Haptics.tick);
+    }
+
+    /// Every light off, and none left to come on by itself: the live picture is going away.
+    fn lightsOut(self: *App) void {
+        self.stopShot();
+        self.hint_until = 0;
+        if (self.light == .steady) {
+            self.giveMeterBack();
+            self.light = light.afterPreview(self.light);
+            if (self.gpu.ready()) self.place();
+            self.send(.none);
+        }
+        self.brighten();
     }
 
     /// A button in the row: opens its dial, or closes it if it's open.
@@ -586,10 +710,11 @@ const App = struct {
                         if (c.AKeyEvent_getAction(event) == c.AKEY_EVENT_ACTION_UP) self.timer_back = false;
                         return true;
                     }
-                    if (self.timer.remaining != 0) {
+                    if (self.timer.remaining != 0 or self.shot.active()) {
                         self.timer_back = c.AKeyEvent_getAction(event) == c.AKEY_EVENT_ACTION_DOWN;
                         self.timer.cancel();
-                        log.info("timer: cancelled", .{});
+                        self.stopShot();
+                        log.info("shot: cancelled", .{});
                         self.dirty = true;
                         return true;
                     }
@@ -616,6 +741,12 @@ const App = struct {
                 const y = c.AMotionEvent_getY(event, 0);
                 const l = self.layout;
                 const on = l.onShutter(x, y);
+                if (action == c.AMOTION_EVENT_ACTION_DOWN and self.shot.active()) {
+                    // The photo under way can only be called off: by the light button where it
+                    // shows, or by Back.
+                    if (!self.shot.fillsScreen() and l.buttonAt(x, y) == .light) self.pressLight();
+                    return true;
+                }
                 if (action == c.AMOTION_EVENT_ACTION_MOVE) self.touchMoved(x, y);
                 if (action == c.AMOTION_EVENT_ACTION_UP) self.touchUp();
                 if (action == c.AMOTION_EVENT_ACTION_UP or action == c.AMOTION_EVENT_ACTION_CANCEL) self.touch = null;
@@ -642,19 +773,23 @@ const App = struct {
                         }
                     } else if (l.inPreview(x, y) != null) {
                         self.touch = .{ .on = .preview, .x = x, .y = y, .at = log.now() };
-                    } else if (Layout.near(x, y, l.timer_x, l.buttons_y, l.button_r)) {
-                        self.timer.cycle();
-                        log.info("timer: {t}", .{self.timer.delay});
-                        self.feel(jni.Haptics.tick);
-                    } else if (Layout.near(x, y, l.grid_x, l.buttons_y, l.button_r)) {
-                        self.settings.grid = !self.settings.grid;
-                        self.saveSettings();
-                    } else if (self.camera.can_raw and Layout.near(x, y, l.raw_x, l.buttons_y, l.button_r)) {
-                        self.toggleRaw();
-                    } else if (Layout.near(x, y, l.level_x, l.buttons_y, l.button_r)) {
-                        self.settings.level = !self.settings.level;
-                        self.saveSettings();
-                        if (self.resumed) self.listen(true);
+                    } else if (l.buttonAt(x, y)) |button| switch (button) {
+                        .timer => {
+                            self.timer.cycle();
+                            log.info("timer: {t}", .{self.timer.delay});
+                            self.feel(jni.Haptics.tick);
+                        },
+                        .light => if (self.camera.isOpen() and self.camera.caps.any()) self.pressLight(),
+                        .grid => {
+                            self.settings.grid = !self.settings.grid;
+                            self.saveSettings();
+                        },
+                        .raw => if (self.camera.can_raw) self.toggleRaw(),
+                        .level => {
+                            self.settings.level = !self.settings.level;
+                            self.saveSettings();
+                            if (self.resumed) self.listen(true);
+                        },
                     },
                     c.AMOTION_EVENT_ACTION_UP, c.AMOTION_EVENT_ACTION_CANCEL => self.pressing = false,
                     c.AMOTION_EVENT_ACTION_MOVE => if (self.pressing and !on) {
@@ -799,6 +934,7 @@ const App = struct {
     fn flipCamera(self: *App) void {
         if (!self.resumed or !self.allowed) return;
         self.closeCamera();
+        self.light = .off;
         self.camera.front = !self.camera.front;
         self.open = null;
         self.openCamera();
@@ -811,6 +947,7 @@ const App = struct {
     fn cancelInput(self: *App) void {
         self.motion.reset();
         self.timer.cancel();
+        self.stopShot();
         self.timer_back = false;
         self.flash_until = 0;
         self.loupe_until = 0;
@@ -823,6 +960,7 @@ const App = struct {
     fn openGallery(self: *App) void {
         const env = self.env orelse return;
         self.cancelInput();
+        self.lightsOut();
         self.listen(false);
         self.camera.pause();
         self.gallery.open(env, self.layout);
@@ -859,6 +997,8 @@ const App = struct {
 
     fn pressShutter(self: *App) void {
         if (!self.resumed or !self.gpu.ready() or !self.camera.isOpen()) return;
+        // One lit photo at a time, however often the shutter or a volume key is pressed.
+        if (self.shot.active()) return;
         switch (self.timer.press(log.now())) {
             .capture => self.shoot(false),
             .started, .cancelled => |action| {
@@ -874,7 +1014,8 @@ const App = struct {
     fn autoCandidate(self: *const App) ?low_light.Exposure {
         if (self.camera.analogue_limit == 0 or self.camera.raw_target != null or
             self.manual or self.iso != null or self.shutter_ns != null or self.balance != null or
-            self.ev != 0 or self.camera.controls.lock or self.meter_wait != 0) return null;
+            self.ev != 0 or self.camera.controls.lock or self.meter_wait != 0 or
+            self.light == .flash or self.shot.active()) return null;
         const e = self.camera.status.alternativeExposure() orelse return null;
         if (e.iso < camera_mod.iso_range[0] or e.iso > camera_mod.iso_range[1] or
             e.ns < camera_mod.exposure_range[0] or e.ns > camera_mod.exposure_range[1]) return null;
@@ -897,10 +1038,111 @@ const App = struct {
 
     fn shoot(self: *App, timed: bool) void {
         self.dirty = true;
-        if (!self.camera.shoot(self.turn, self.plannedExposure())) return;
+        const plan = light.plan(self.light, self.camera.caps, self.metering(), self.camera.status.dark());
+        if (plan.waits()) return self.lightUp(plan, timed);
+        const flash = plan == .single;
+        if (self.camera.shoot(.{
+            .turn = self.turn,
+            .alternative = self.plannedExposure(),
+            .fire = if (flash) .single else .none,
+            .wb = if (flash) self.flashWb() else null,
+        }) == null) return;
         // A timer shot should be free of vibration at the moment of exposure.
         if (!timed) self.feel(jni.Haptics.click);
         self.flash_until = log.now() + flash_ns;
+    }
+
+    /// The white balance for a photo the flash lights, unless one was set by hand. The live
+    /// picture never shows that light, so its own automatic balance can't know it.
+    fn flashWb(self: *const App) ?[2]f32 {
+        return if (self.camera.hasTrueColor() and self.balance == null) self.camera.gainsForKelvin(flash_kelvin) else null;
+    }
+
+    /// The light for a photo comes on; `lightTick` takes it once the light has arrived and the
+    /// exposure has settled in it.
+    fn lightUp(self: *App, plan: light.Plan, timed: bool) void {
+        self.touch = null;
+        self.thumb_pressed = false;
+        self.loupe_until = 0;
+        self.hint_until = 0;
+        // A locked exposure was metered without this light. Let it go for the photo.
+        if (self.ring) |r| if (r.locked) {
+            self.unlocked = true;
+            self.relock_by = 0;
+        };
+        // The pre-flash would send continuous autofocus searching: hold it for the run.
+        const holds_focus = plan == .precapture and self.camera.has_af and !self.manual and self.ring == null;
+        self.camera.watch(true);
+        self.shot.begin(.{
+            .plan = plan,
+            .metering = self.metering(),
+            .holds_focus = holds_focus,
+            .balances = self.camera.hasTrueColor() and self.balance == null,
+        }, log.now());
+        if (plan != .precapture) self.keepMeter();
+        self.brighten();
+        self.settle();
+        self.send(.none);
+        if (plan == .precapture) {
+            self.shot.sequence = self.camera.startFlashRun(holds_focus) orelse {
+                log.err("light: the camera refused a flash run", .{});
+                return self.stopShot();
+            };
+        }
+        // Now, not at the exposure: that should be free of vibration.
+        if (!timed) self.feel(jni.Haptics.click);
+        log.info("light: {t}", .{plan});
+    }
+
+    fn lightTick(self: *App, now: u64) void {
+        switch (self.shot.step(now)) {
+            .wait => {},
+            .take => {
+                const exposure = self.displayedExposure();
+                const sequence = self.camera.shoot(.{
+                    .turn = self.turn,
+                    .fire = if (self.shot.plan == .precapture) .metered else .none,
+                    .wb = if (self.shot.fires(self.light)) self.flashWb() else null,
+                }) orelse {
+                    log.err("light: the camera refused the photo", .{});
+                    return self.stopShot();
+                };
+                self.shot.taken(sequence, exposure.ns, now);
+                // Dimming the picture would dim the light, where the screen is the light.
+                if (!self.shot.fillsScreen()) self.flash_until = now + flash_ns;
+                self.dirty = true;
+            },
+            .release => {
+                if (!self.shot.finished) log.warn("light: no word of the photo; light off", .{});
+                const filled = self.shot.fillsScreen();
+                self.stopShot();
+                if (filled) self.flash_until = now + flash_ns;
+            },
+        }
+        if (self.unlocked and !self.shot.active()) {
+            const locked = if (self.ring) |r| r.locked else false;
+            if (!locked) {
+                self.unlocked = false;
+            } else if ((self.meter_wait == 0 and !self.camera.status.aeSettling()) or now >= self.relock_by) {
+                self.unlocked = false;
+                self.send(.none);
+            }
+        }
+    }
+
+    /// The light for a photo goes off again: the photo is exposed, or called off.
+    fn stopShot(self: *App) void {
+        if (!self.shot.active()) return;
+        const was = self.shot;
+        self.shot.stop();
+        self.camera.watch(false);
+        if (was.plan == .precapture and was.phase == .waiting) self.camera.cancelFlashRun();
+        if (self.light != .steady) self.giveMeterBack();
+        self.relock_by = log.now() + relock_ns;
+        self.brighten();
+        self.settle();
+        self.send(if (was.holds_focus) .cancel else .none);
+        self.dirty = true;
     }
 
     /// A static loupe, a held finger, a countdown or an Undo message only needs
@@ -913,6 +1155,13 @@ const App = struct {
             return shutter.waitMs(now, if (self.gallery.toast) |t| t.until else null);
         }
         var next = self.timer.next();
+        for ([_]?u64{
+            self.shot.next(),
+            if (self.hint_until != 0) self.hint_until else null,
+            if (self.unlocked and !self.shot.active()) self.relock_by else null,
+        }) |wake| if (wake) |at| {
+            next = @min(next orelse at, at);
+        };
         if (self.open == .focus and self.loupe_until != 0)
             next = @min(next orelse self.loupe_until, self.loupe_until);
         if (self.touch) |t| {
@@ -939,11 +1188,16 @@ const App = struct {
             self.loupe_until = 0;
             self.dirty = true;
         }
+        if (self.hint_until != 0 and now >= self.hint_until) {
+            self.hint_until = 0;
+            self.dirty = true;
+        }
         switch (self.timer.tick(now)) {
             .idle => {},
             .redraw => self.dirty = true,
             .capture => self.shoot(true),
         }
+        self.lightTick(now);
         if (self.flash_until != 0) {
             if (now >= self.flash_until) self.flash_until = 0;
             self.dirty = true;
@@ -954,25 +1208,41 @@ const App = struct {
         if (!self.gpu.ready() or !self.dirty) return;
         self.dirty = false;
         const l = self.layout;
-        self.gpu.begin();
+        if (self.shot.fillsScreen()) {
+            self.gpu.begin(white);
+            self.gpu.end();
+            // The light counts from here, not from the press.
+            self.shot.shown(log.now());
+            return;
+        }
+        const lit = self.screenLit();
+        const look = if (lit) overlay.bright else overlay.dark;
+        self.gpu.begin(if (self.gallery.view == .closed) look.paper else overlay.dark.paper);
         if (self.gallery.view != .closed) {
             self.gallery.draw(&self.gpu, &self.font);
             self.gpu.end();
             return;
         }
         const texel = [2]f32{ 1.0 / @as(f32, camera_mod.preview_w), 1.0 / @as(f32, camera_mod.preview_h) };
-        self.gpu.drawFrame(l.preview, self.camera.orientation, texel, .{ .peaking = self.open == .focus, .mirror = self.camera.front });
+        self.gpu.drawFrame(l.preview, self.camera.orientation, texel, .{
+            .peaking = self.open == .focus,
+            .mirror = self.camera.front,
+            .radius = if (lit) 20 * l.dp else 0,
+        });
         const now = log.now();
         const flash = @as(f32, @floatFromInt(self.flash_until -| now)) / flash_ns;
-        if (flash > 0) self.gpu.shape(l.preview, 0, 0, .{ 0, 0, 0, 0.75 * flash });
+        if (flash > 0) self.gpu.shape(l.preview, if (lit) 20 * l.dp else 0, 0, .{ 0, 0, 0, 0.75 * flash });
         if (self.settings.grid) overlay.grid(&self.gpu, l.preview, l.dp);
         if (self.settings.level) if (overlay.levelOf(self.gravity, self.turn)) |lv| overlay.level(&self.gpu, l.preview, l.dp, lv);
-        overlay.levelIcon(&self.gpu, l.level_x, l.buttons_y, l.dp, self.settings.level);
-        overlay.gridIcon(&self.gpu, l.grid_x, l.buttons_y, l.dp, self.settings.grid);
-        if (self.camera.can_raw) self.drawRawButton();
-        self.drawTimerButton();
+        overlay.levelIcon(&self.gpu, l.level_x, l.buttons_y, l.dp, self.settings.level, look);
+        overlay.gridIcon(&self.gpu, l.grid_x, l.buttons_y, l.dp, self.settings.grid, look);
+        if (self.camera.isOpen() and self.camera.caps.any()) self.drawLightButton(look);
+        if (self.camera.can_raw) self.drawRawButton(look);
+        self.drawTimerButton(look);
         if (self.ring) |r| focus.ring(&self.gpu, &self.font, r.x, r.y, l.dp, @floatCast(log.ms(r.at, now)), self.camera.status.afState(), r.locked);
         if (self.open) |control| {
+            // The dial and its reading are made for a dark ground.
+            if (lit) self.gpu.shape(.{ .x = 0, .y = l.dial.y - 32 * l.dp, .w = l.dial.w, .h = l.dial.h + 32 * l.dp }, 0, 0, .{ 0, 0, 0, 0.82 });
             if (control == .focus) {
                 focus.dial(&self.gpu, &self.font, l.dial, self.dial_p, l.dp);
                 controls.drawAuto(&self.gpu, &self.font, l.dial, false, l.dp);
@@ -981,11 +1251,12 @@ const App = struct {
                 controls.stopDial(&self.gpu, &self.font, l.dial, control, self.dial_pos, self.isAuto(control), l.dp);
             }
         }
-        self.drawChips();
-        self.drawThumb();
-        self.gpu.circle(l.switch_x, l.shutter_y, l.thumb_r, 0, .{ 1, 1, 1, 0.14 });
-        overlay.switchIcon(&self.gpu, l.switch_x, l.shutter_y, l.dp, white);
-        self.drawShutter(flash);
+        self.drawChips(look);
+        self.drawThumb(look);
+        self.gpu.circle(l.switch_x, l.shutter_y, l.thumb_r, 0, overlay.faded(look.ink, 0.14));
+        overlay.switchIcon(&self.gpu, l.switch_x, l.shutter_y, l.dp, look.ink);
+        self.drawShutter(flash, look);
+        if (now < self.hint_until) self.drawHint();
         self.gpu.end();
         if (!self.first_frame_shown and self.gpu.hasFrame()) {
             self.first_frame_shown = true;
@@ -994,13 +1265,47 @@ const App = struct {
         }
     }
 
-    fn drawTimerButton(self: *App) void {
+    /// A bolt: crossed out while there's no extra light, else with the mode's name on yellow.
+    /// Automatic flash loses the yellow while exposure is set by hand, when it can't fire.
+    fn drawLightButton(self: *App, look: overlay.Look) void {
+        const l = self.layout;
+        const dp = l.dp;
+        const x = l.light_x;
+        const y = l.buttons_y;
+        if (self.light == .off) {
+            overlay.boltIcon(&self.gpu, x, y, dp, look.ink, look.paper);
+            return;
+        }
+        const armed = self.light != .auto or self.metering() == .camera;
+        const ink: gpu_mod.Color = if (armed) .{ 0, 0, 0, 1 } else overlay.faded(look.ink, 0.5);
+        const text = light.label(self.light, self.camera.caps);
+        const size = 10 * dp;
+        const content = 9 * dp + 3 * dp + self.font.width(text, size);
+        const w = @min(content + 16 * dp, layout_mod.light_pill_dp * dp);
+        const box: Rect = .{ .x = x - w / 2, .y = y - 13 * dp, .w = w, .h = 26 * dp };
+        self.gpu.shape(box, 13 * dp, if (armed) 0 else 1.5 * dp, if (armed) overlay.yellow else ink);
+        overlay.boltIcon(&self.gpu, x - content / 2 + 4.5 * dp, y, 0.78 * dp, ink, null);
+        self.font.draw(&self.gpu, text, x - content / 2 + 12 * dp, y + 3.6 * dp, size, ink);
+    }
+
+    /// What the light button just chose, in words, at the top of the picture.
+    fn drawHint(self: *App) void {
+        const l = self.layout;
+        const text = light.hint(self.light, self.camera.caps, self.metering());
+        const size = 12 * l.dp;
+        const w = self.font.width(text, size) + 24 * l.dp;
+        const box: Rect = .{ .x = (l.width - w) / 2, .y = l.preview.y + 12 * l.dp, .w = w, .h = 30 * l.dp };
+        self.gpu.shape(box, 15 * l.dp, 0, .{ 0, 0, 0, 0.72 });
+        self.font.center(&self.gpu, text, l.width / 2, box.y + 19.3 * l.dp, size, white);
+    }
+
+    fn drawTimerButton(self: *App, look: overlay.Look) void {
         const l = self.layout;
         const dp = l.dp;
         const x = l.timer_x;
         const y = l.buttons_y;
         if (self.timer.delay == .off) {
-            overlay.timerIcon(&self.gpu, x, y, dp, white);
+            overlay.timerIcon(&self.gpu, x, y, dp, look.ink);
             return;
         }
         const ink: gpu_mod.Color = .{ 0, 0, 0, 1 };
@@ -1010,21 +1315,23 @@ const App = struct {
         self.font.center(&self.gpu, self.timer.delay.label(), x + 9 * dp, y + 4.5 * dp, 12 * dp, ink);
     }
 
-    fn drawShutter(self: *App, flash: f32) void {
+    fn drawShutter(self: *App, flash: f32, look: overlay.Look) void {
         const l = self.layout;
         const dp = l.dp;
         const x = l.shutter_x;
         const y = l.shutter_y;
-        self.gpu.circle(x, y, l.shutter_r, 4 * dp, if (self.timer.delay == .off) white else overlay.yellow);
+        self.gpu.circle(x, y, l.shutter_r, 4 * dp, if (self.timer.delay == .off) look.ink else look.accent);
         if (self.timer.remaining == 0) {
             // Contract on capture, then ease out over the existing preview flash.
-            const inset = @max(if (self.pressing) @as(f32, 3) else 0, 6 * flash * flash);
-            self.gpu.circle(x, y, l.shutter_r - (7 + inset) * dp, 0, if (self.pressing) pressed_grey else white);
+            // It stays pressed while the flash meters.
+            const down = self.pressing or self.shot.active();
+            const inset = @max(if (down) @as(f32, 3) else 0, 6 * flash * flash);
+            self.gpu.circle(x, y, l.shutter_r - (7 + inset) * dp, 0, if (down) pressed_grey else look.ink);
             return;
         }
         // A stop button replaces the shutter for the duration of the countdown.
         const stop: Rect = .{ .x = x - 14 * dp, .y = y - 14 * dp, .w = 28 * dp, .h = 28 * dp };
-        self.gpu.shape(stop, 6 * dp, 0, overlay.yellow);
+        self.gpu.shape(stop, 6 * dp, 0, look.accent);
         const show_glass = self.open == .focus and self.loupe_until != 0;
         const cy = l.preview.y + if (show_glass) l.preview.h * 0.62 else @min(74 * dp, l.preview.h / 3);
         self.gpu.circle(x, cy, 42 * dp, 0, .{ 0, 0, 0, 0.72 });
@@ -1032,20 +1339,20 @@ const App = struct {
     }
 
     /// "RAW" in a small box: filled yellow when DNGs are being saved too.
-    fn drawRawButton(self: *App) void {
+    fn drawRawButton(self: *App, look: overlay.Look) void {
         const l = self.layout;
         const box: Rect = .{ .x = l.raw_x - 21 * l.dp, .y = l.buttons_y - 12 * l.dp, .w = 42 * l.dp, .h = 24 * l.dp };
         if (self.settings.raw) {
             self.gpu.shape(box, 6 * l.dp, 0, overlay.yellow);
             self.font.center(&self.gpu, "RAW", l.raw_x, l.buttons_y + 4.5 * l.dp, 12 * l.dp, .{ 0, 0, 0, 1 });
         } else {
-            self.gpu.shape(box, 6 * l.dp, 1.5 * l.dp, white);
-            self.font.center(&self.gpu, "RAW", l.raw_x, l.buttons_y + 4.5 * l.dp, 12 * l.dp, white);
+            self.gpu.shape(box, 6 * l.dp, 1.5 * l.dp, look.ink);
+            self.font.center(&self.gpu, "RAW", l.raw_x, l.buttons_y + 4.5 * l.dp, 12 * l.dp, look.ink);
         }
     }
 
     /// The gallery button: the newest photo, in a rounded square.
-    fn drawThumb(self: *App) void {
+    fn drawThumb(self: *App, look: overlay.Look) void {
         const l = self.layout;
         const r = l.thumb_r * (if (self.thumb_pressed) @as(f32, 0.92) else 1);
         const box: Rect = .{ .x = l.thumb_x - r, .y = l.shutter_y - r, .w = r * 2, .h = r * 2 };
@@ -1055,11 +1362,11 @@ const App = struct {
             self.gpu.shape(box, 12 * l.dp, 0, .{ 0.14, 0.14, 0.14, 1 });
             overlay.galleryIcon(&self.gpu, l.thumb_x, l.shutter_y, l.dp);
         }
-        self.gpu.shape(box, 12 * l.dp, 1.5 * l.dp, .{ 1, 1, 1, 0.85 });
+        self.gpu.shape(box, 12 * l.dp, 1.5 * l.dp, overlay.faded(look.ink, 0.85));
     }
 
     /// The row of controls: each shows its value, yellow when set by hand.
-    fn drawChips(self: *App) void {
+    fn drawChips(self: *App, look: overlay.Look) void {
         const l = self.layout;
         const both = self.iso != null and self.shutter_ns != null;
         const w = l.width / 5 - 6 * l.dp;
@@ -1078,7 +1385,7 @@ const App = struct {
             else
                 .{ .caption = "EV", .value = controls.evLabel(&buf[4], self.ev), .manual = self.ev != 0, .open = self.open == .ev },
         };
-        for (chips, 0..) |chip, i| controls.chip(&self.gpu, &self.font, l.chipX(i), l.bar_y, w, l.dp, chip);
+        for (chips, 0..) |chip, i| controls.chip(&self.gpu, &self.font, l.chipX(i), l.bar_y, w, l.dp, chip, look);
     }
 
     /// A square of the picture around `loupe_at`, about four times bigger, near the top.
@@ -1092,6 +1399,31 @@ const App = struct {
             .radius = 14 * l.dp,
         });
         self.gpu.shape(glass.box, 14 * l.dp, 1.5 * l.dp, .{ 1, 1, 1, 0.9 });
+    }
+
+    /// Once round the loop: sleeps until something is due or comes in, deals with it, draws.
+    pub fn turnOnce(self: *App) void {
+        // Drain input and lifecycle events before any timer can fire.
+        var timeout = self.waitMs();
+        while (!self.quit) {
+            var fd: c_int = 0;
+            var events: c_int = 0;
+            var data: ?*anyopaque = null;
+            const id = c.ALooper_pollOnce(timeout, &fd, &events, &data);
+            timeout = 0;
+            if (id < 0) break;
+            switch (id) {
+                id_events => self.handleEvents(),
+                id_input => self.handleInput(),
+                id_frames => self.handleFrames(),
+                id_sensor => self.handleSensor(),
+                id_library => self.handleLibrary(),
+                else => {},
+            }
+        }
+        if (self.quit) return;
+        self.tick();
+        self.draw();
     }
 };
 
@@ -1117,28 +1449,5 @@ pub fn run(glue: *main.Glue) void {
     _ = c.ALooper_addFd(looper, self.camera.frames.fd, id_frames, c.ALOOPER_EVENT_INPUT, null, null);
     if (library.isStarted()) _ = c.ALooper_addFd(looper, library.ready.fd, id_library, c.ALOOPER_EVENT_INPUT, null, null);
 
-    while (!self.quit) {
-        // Drain input and lifecycle events before any timer can fire.
-        var timeout = self.waitMs();
-        while (!self.quit) {
-            var fd: c_int = 0;
-            var events: c_int = 0;
-            var data: ?*anyopaque = null;
-            const id = c.ALooper_pollOnce(timeout, &fd, &events, &data);
-            timeout = 0;
-            if (id < 0) break;
-            switch (id) {
-                id_events => self.handleEvents(),
-                id_input => self.handleInput(),
-                id_frames => self.handleFrames(),
-                id_sensor => self.handleSensor(),
-                id_library => self.handleLibrary(),
-                else => {},
-            }
-        }
-        if (!self.quit) {
-            self.tick();
-            self.draw();
-        }
-    }
+    while (!self.quit) self.turnOnce();
 }

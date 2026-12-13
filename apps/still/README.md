@@ -1,4 +1,4 @@
-# still
+# <img src="docs/icon.png" width="64" height="64" align="middle" alt=""> still
 
 A fast photo camera for Android that keeps pictures the way the sensor saw them: no noise
 smoothing, no sharpening, no multi-frame tricks. Written in Zig as a `NativeActivity`: no Java
@@ -15,6 +15,16 @@ own until zui has an Android layer.
   Tap the stop square, press a volume key again or press Back to cancel. Switching cameras,
   changing RAW or opening the gallery also cancels the shot. Leaving the app resets the timer
   to off.
+- **Flash and light.** The bolt in the middle of the top bar goes through what the open camera
+  really has. It starts **off**, and is off again after you switch cameras or leave the app.
+
+  | | Back camera | Front camera without a lamp |
+  | --- | --- | --- |
+  | **AUTO** | the flash fires when the camera finds the scene too dark | – |
+  | **ON** | the flash fires with every photo | the screen turns white for the photo |
+  | **TORCH** / **LIGHT** | the lamp stays on while you frame | a bright white border round a smaller picture |
+
+  [How it works](#flash-and-light) has the details.
 - **No processing.** Noise reduction and edge sharpening are off for photos, and each photo is a
   single exposure. JPEGs are saved at quality 98 to `DCIM/still`.
 - **Low light.** In Auto on the Phone (2a) rear camera, Still can halve high ISO and double
@@ -47,6 +57,47 @@ own until zui has an Android layer.
 The app asks for the camera permission only. It needs no storage permission, because Android
 lets an app manage the photos it saved itself.
 
+## Flash and light
+
+**What a press does.** With the light off, or with the torch or the white border already on, the
+photo is taken at once, as always. A flash has to be metered first:
+
+- **Back camera, AUTO and ON:** the camera focuses and holds, fires a short pre-flash to meter by,
+  then the flash with the photo. Expect up to about a second. In AUTO, a scene that is bright
+  enough skips all of it.
+- **Front camera, ON:** the whole screen turns white at full brightness. At least 0.4 s later, once
+  exposure and colour have settled in that light, the photo is taken. The screen stays white until
+  the exposure ends.
+
+The waits are bounded: after 2.5 s for a flash, or 2 s for the screen, the photo is taken with what
+there is. One press takes one photo, however often you press meanwhile. With the self-timer, the
+metering starts when the countdown ends. **Back** calls a waiting photo off. So does the bolt where it
+shows, which also switches the light off.
+
+**With settings made by hand:**
+
+- ISO *and* shutter set: they're kept exactly, and the flash fires at its fixed power at once. Too
+  bright or too dark is then yours to correct.
+- Only one of them set: the torch comes on for the photo, so the app can meter the other one in
+  its light. AUTO can't judge the dark then, so the bolt goes grey and skips it.
+- Exposure locked by holding the picture: the lock lets go for the flash photo and comes back after
+  it. Focus stays locked.
+- White balance on automatic: flash photos get daylight colours (5500 K), since the live picture
+  never shows the flash's light. A white balance you set is used as it is.
+- RAW works with all of it. The low-light ISO adjustment stays out of flash photos.
+
+**When lights go off.** The torch and the white border go off when you open the gallery, switch
+cameras, turn RAW on or off, leave the app, or the camera fails. They don't come back by themselves.
+Full brightness is a wish of still's own window, so your brightness setting is never touched.
+
+**Limits:**
+
+- The flash fires once per photo. There is no red-eye reduction.
+- Cameras differ in how their flash meters. still uses Android's standard flash sequence and has no
+  tuning for any one phone.
+- The white border can't be brighter than the screen. It reaches a face at arm's length, not a room.
+- Colour under mixed light (a warm lamp and the flash) is a compromise, as with any flash.
+
 ## Building
 
 From the repository's root, with what [the root README](../../README.md#building) lists:
@@ -55,8 +106,14 @@ From the repository's root, with what [the root README](../../README.md#building
 shared/android/apk.sh still            # zig-out/still.apk, release-safe build
 shared/android/apk.sh still install    # ... and install it over adb
 OPTIMIZE=fast shared/android/apk.sh still
-zig build test-still                   # host tests for DNG, text, layout and the self-timer
+zig build test-still                   # the tests that run on this PC
 ```
+
+The tests need no phone. Some check the parts without Android (DNG, text, layout, the self-timer,
+the light's timing). The others run the app's own thread and camera code against a pretend phone
+(`test/phone.zig`), with a camera, a lamp, a screen and a clock: every mode, every way a photo can
+be called off, a camera that fails, and long random sessions. They can't show how a real flash photo
+looks.
 
 The APK is signed with the standard Android debug key, which the script creates if missing. The
 app needs Android 12 (API 31) or later, and a camera that supports manual sensor control for the
@@ -72,6 +129,7 @@ To read the app's log: `adb logcat -s still`
 | `src/app.zig` | the app's thread: events, touch, drawing, the camera screen |
 | `src/layout.zig` | viewfinder, magnifier and touch geometry, including system bar and cutout insets |
 | `src/shutter.zig` | self-timer, cancellation and looper deadlines |
+| `src/light.zig` | flash, torch and screen light: what each camera offers, and when a photo may start |
 | `src/low_light.zig` | Motion check and low-light exposure selection |
 | `src/camera.zig` | Camera2 (NDK): live picture, photos, RAW, controls |
 | `src/controls.zig` | the pro controls' stops, dials and buttons |
@@ -86,8 +144,10 @@ To read the app's log: `adb logcat -s still`
 | `src/library.zig` | listing, decoding, sharing and trashing the app's photos |
 | `src/gallery.zig` | the gallery's grid and viewer |
 | `src/settings.zig` | the few things remembered between runs |
-| `src/jni.zig` | calls into Android's Java side |
+| `src/jni.zig` | calls into Android's Java side, such as the window's brightness |
+| `src/work_queue.zig` | jobs for the saver and the photo decoder |
 | `src/pure_tests.zig` | the tests that need no Android |
+| `test/` | the app and its camera code on a pretend phone |
 | `still.zig` | still's part of the repo build: `libstill.so`, linked against the NDK and zui |
 
 Status and what's next: [docs/PLAN.md](docs/PLAN.md).

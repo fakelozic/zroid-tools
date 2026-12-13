@@ -6,7 +6,7 @@ const std = @import("std");
 const c = @import("c");
 const jni = @import("jni.zig");
 const log = @import("log.zig");
-const sync = @import("zui").os.sync;
+const WorkQueue = @import("work_queue.zig").WorkQueue;
 const library = @import("library.zig");
 const dng = @import("dng.zig");
 const linux = std.os.linux;
@@ -35,8 +35,7 @@ pub const Raw = struct {
 
 const Job = union(enum) { jpeg: Photo, raw: Raw };
 
-var queue: sync.Queue(Job, 16) = .{};
-var bell: sync.Bell = undefined;
+var queue: WorkQueue(Job, 16) = .{};
 var started = false;
 var vm: [*c]c.JavaVM = undefined;
 
@@ -71,7 +70,6 @@ pub fn start(env: jni.Env, java_vm: [*c]c.JavaVM, activity: c.jobject) void {
         log.err("store: the photo library can't be reached; photos won't be saved", .{});
         return;
     };
-    bell = sync.Bell.open() catch return;
     vm = java_vm;
     _ = std.Thread.spawn(.{}, run, .{}) catch {
         log.err("store: no saver thread", .{});
@@ -123,17 +121,13 @@ fn buildField(env: jni.Env, build: c.jclass, name: [*:0]const u8, buf: []u8) []c
 /// still owns `photo.jpeg`.
 pub fn save(photo: Photo) bool {
     if (!started) return false;
-    if (!queue.push(.{ .jpeg = photo })) return false;
-    bell.ring();
-    return true;
+    return queue.push(.{ .jpeg = photo });
 }
 
 /// Hands a raw photo to the saver; false if it can't (the caller still owns its memory).
 pub fn saveRaw(raw: Raw) bool {
     if (!started) return false;
-    if (!queue.push(.{ .raw = raw })) return false;
-    bell.ring();
-    return true;
+    return queue.push(.{ .raw = raw });
 }
 
 fn run() void {
@@ -142,37 +136,35 @@ fn run() void {
         return;
     };
     while (true) {
-        bell.wait();
-        while (queue.pop()) |job| {
-            const photo = switch (job) {
-                .jpeg => |p| p,
-                .raw => |r| {
-                    defer std.heap.c_allocator.free(r.pixels);
-                    defer if (r.shot.shading) |m| std.heap.c_allocator.free(m);
-                    const began = log.now();
-                    writeRaw(env, r) catch |e| {
-                        log.err("store: saving a raw photo failed: {t}", .{e});
-                        continue;
-                    };
-                    log.info("saved DNG: {d:.0} ms writing, {d:.0} ms from the press", .{ log.ms(began, log.now()), log.ms(r.pressed, log.now()) });
+        const job = queue.take();
+        const photo = switch (job) {
+            .jpeg => |p| p,
+            .raw => |r| {
+                defer std.heap.c_allocator.free(r.pixels);
+                defer if (r.shot.shading) |m| std.heap.c_allocator.free(m);
+                const began = log.now();
+                writeRaw(env, r) catch |e| {
+                    log.err("store: saving a raw photo failed: {t}", .{e});
                     continue;
-                },
-            };
-            defer std.heap.c_allocator.free(photo.jpeg);
-            const began = log.now();
-            const id = write(env, photo) catch |e| {
-                log.err("store: saving a photo failed: {t}", .{e});
+                };
+                log.info("saved DNG: {d:.0} ms writing, {d:.0} ms from the press", .{ log.ms(began, log.now()), log.ms(r.pressed, log.now()) });
                 continue;
-            };
-            const done = log.now();
-            log.info("saved {d} KB: {d:.0} ms writing, {d:.0} ms from the press", .{ photo.jpeg.len / 1024, log.ms(began, done), log.ms(photo.pressed, done) });
-            // The gallery button's picture, straight from the bytes in hand.
-            if (library.decode(.{ .bytes = photo.jpeg }, id, .thumb)) |d| {
-                var fresh = d;
-                fresh.fresh = true;
-                library.give(fresh);
-            } else |_| {}
-        }
+            },
+        };
+        defer std.heap.c_allocator.free(photo.jpeg);
+        const began = log.now();
+        const id = write(env, photo) catch |e| {
+            log.err("store: saving a photo failed: {t}", .{e});
+            continue;
+        };
+        const done = log.now();
+        log.info("saved {d} KB: {d:.0} ms writing, {d:.0} ms from the press", .{ photo.jpeg.len / 1024, log.ms(began, done), log.ms(photo.pressed, done) });
+        // The gallery button's picture, straight from the bytes in hand.
+        if (library.decode(.{ .bytes = photo.jpeg }, id, .thumb)) |d| {
+            var fresh = d;
+            fresh.fresh = true;
+            library.give(fresh);
+        } else |_| {}
     }
 }
 

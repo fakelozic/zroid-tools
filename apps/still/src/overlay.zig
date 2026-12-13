@@ -8,7 +8,19 @@ const Color = gpu_mod.Color;
 
 pub const yellow: Color = .{ 1.0, 0.84, 0.04, 1 };
 
-fn faded(color: Color, alpha: f32) Color {
+/// What the controls are drawn with.
+pub const Look = struct {
+    paper: Color,
+    ink: Color,
+    /// Switched on, or set by hand.
+    accent: Color,
+};
+
+pub const dark: Look = .{ .paper = .{ 0, 0, 0, 1 }, .ink = .{ 1, 1, 1, 1 }, .accent = yellow };
+/// While the screen lights the subject: yellow would vanish on white, so the accent is a deep amber.
+pub const bright: Look = .{ .paper = .{ 1, 1, 1, 1 }, .ink = .{ 0.07, 0.07, 0.08, 1 }, .accent = .{ 0.62, 0.38, 0, 1 } };
+
+pub fn faded(color: Color, alpha: f32) Color {
     return .{ color[0], color[1], color[2], color[3] * alpha };
 }
 
@@ -68,8 +80,8 @@ pub fn level(g: *Gpu, r: Rect, dp: f32, l: Level) void {
 }
 
 /// The grid button's picture: a rounded square split in thirds.
-pub fn gridIcon(g: *Gpu, cx: f32, cy: f32, dp: f32, on: bool) void {
-    const color = if (on) yellow else Color{ 1, 1, 1, 0.85 };
+pub fn gridIcon(g: *Gpu, cx: f32, cy: f32, dp: f32, on: bool, look: Look) void {
+    const color = if (on) look.accent else faded(look.ink, 0.85);
     const size = 20 * dp;
     const stroke = 1.6 * dp;
     const box: Rect = .{ .x = cx - size / 2, .y = cy - size / 2, .w = size, .h = size };
@@ -82,8 +94,8 @@ pub fn gridIcon(g: *Gpu, cx: f32, cy: f32, dp: f32, on: bool) void {
 }
 
 /// The level button's picture: the level itself, small.
-pub fn levelIcon(g: *Gpu, cx: f32, cy: f32, dp: f32, on: bool) void {
-    const color = if (on) yellow else Color{ 1, 1, 1, 0.85 };
+pub fn levelIcon(g: *Gpu, cx: f32, cy: f32, dp: f32, on: bool, look: Look) void {
+    const color = if (on) look.accent else faded(look.ink, 0.85);
     const width = 1.8 * dp;
     g.line(cx, cy, 10 * dp, width, 0, color);
     g.line(cx - 10 * dp, cy, 5 * dp, width, 0, faded(color, 0.75));
@@ -131,6 +143,23 @@ pub fn timerIcon(g: *Gpu, cx: f32, cy: f32, dp: f32, color: Color) void {
     g.line(cx + 7.5 * dp, cy - 6.5 * dp, 3.4 * dp, w, -std.math.pi / 4.0, color);
     g.line(cx + 1.7 * dp, cy - 0.7 * dp, 6.5 * dp, w, -std.math.pi / 4.0, color);
     g.circle(cx, cy + dp, 1.5 * dp, 0, color);
+}
+
+/// A lightning bolt, 19 dp tall; crossed out while there's no extra light.
+pub fn boltIcon(g: *Gpu, cx: f32, cy: f32, dp: f32, color: Color, crossed: ?Color) void {
+    const w = 1.7 * dp;
+    const corners = [_][2]f32{ .{ 2, -8.6 }, .{ -5.4, 1.4 }, .{ -0.6, 1.4 }, .{ -2, 8.6 }, .{ 5.4, -1.4 }, .{ 0.6, -1.4 } };
+    for (corners, 0..) |a, i| {
+        const b = corners[(i + 1) % corners.len];
+        const dx = (b[0] - a[0]) * dp;
+        const dy = (b[1] - a[1]) * dp;
+        g.line(cx + (a[0] + b[0]) / 2 * dp, cy + (a[1] + b[1]) / 2 * dp, @sqrt(dx * dx + dy * dy) + w, w, std.math.atan2(dy, dx), color);
+    }
+    const paper = crossed orelse return;
+    // The stroke, with a gap of background beside it so it reads over the bolt.
+    const gap = 1.8 * dp / @sqrt(2.0);
+    g.line(cx + gap, cy - gap, 23 * dp, w * 1.1, std.math.pi / 4.0, paper);
+    g.line(cx, cy, 23 * dp, w, std.math.pi / 4.0, color);
 }
 
 /// The empty gallery button still looks like a way to open photos.
