@@ -1,5 +1,5 @@
 //! Frosted Glass v3 for Tempo: drop-in shaders, material tokens and the crispness fixes, ready
-//! to wire into gpu.zig / theme.zig / ui.zig / text.zig / raster.zig. Nothing imports this file
+//! to wire into gpu.zig / theme.zig / ui.zig / text.zig / icons.zig. Nothing imports this file
 //! yet; it compiles and tests on its own (`zig test src/glass_upgrade.zig`).
 //!
 //! What was wrong (v2 screenshots `r2-focus-frost.png`, `r1-tasks-frost.png`, and the code)
@@ -278,13 +278,14 @@ pub fn snapGlyphRect(m: [4]f32, sx: f32) [4]f32 {
     return .{ @round(m[0]), @round(m[1]), m[2], m[3] };
 }
 
-/// raster.zig's quadratic flattening tolerance. font-rs's `n = 1 + floor((tol·|dev|²)^¼)`
+/// The quadratic flattening tolerance text.zig and icons.zig give zui's rasteriser
+/// (`zui.draw.Raster.fineness`, whose default is font-rs's 3). font-rs's `n = 1 + floor((tol·|dev|²)^¼)`
 /// segments keep every chord within about 1/(4·√tol) px of the curve, whatever its size:
 /// 3.0 gives 0.144 px (facets catch the light on the 200 px timer digits), 14.0 gives 0.067 px
 /// for ~2.2× the segments, at bake time only (the atlas is built once at startup).
 pub const quad_tolerance: f32 = 14.0;
 
-/// Segments raster.zig cuts a quadratic into, for a given tolerance (its formula).
+/// Segments zui's `draw.Raster` cuts a quadratic into, for a given tolerance (its formula).
 pub fn quadSegments(p0: [2]f32, p1: [2]f32, p2: [2]f32, tolerance: f32) usize {
     const devx = p0[0] - 2 * p1[0] + p2[0];
     const devy = p0[1] - 2 * p1[1] + p2[1];
@@ -723,8 +724,8 @@ pub const programs = [_]struct { vs: [:0]const u8, fs: [:0]const u8, name: []con
 //    k == 1: down 0→1, 1→2, 2→5 (offset 1.0 each), up 5→2, 2→1, 1→4 (offset 1.0). 1/32 is
 //    33×75 on the g52: the two extra passes write ~12.5k pixels (`cost_pixels.added_chain`).
 //
-// 5. Text: ui.zig `b.text_gamma = gu.textGamma(u.tt);` raster.zig `quad`:
-//    `const tolerance = gu.quad_tolerance;` (or the literal 14.0: raster.zig is shared with zui).
+// 5. Text: ui.zig `b.text_gamma = gu.textGamma(u.tt);` and, for every glyph and icon,
+//    `raster.fineness = gu.quad_tolerance;` (zui's `draw.Raster`, done in text.zig and icons.zig).
 //
 // 6. Tokens: theme.zig `frosted = gu.frosted` (or copy the values); ui.zig `pane()` uses
 //    `b.glassChrome(r, @splat(radius), g.chrome, g.rim, u.d(g.rim_dp), true)` with

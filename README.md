@@ -36,7 +36,8 @@ You need:
   Kotlin to what the app uses.
 
 The build fetches [zui](https://github.com/fakelozic/zui), the Zig UI library the apps are moving
-onto, at the commit `build.zig.zon` names. still uses its text and threads already.
+onto, at the commit `build.zig.zon` names. still uses its text and threads already; Tempo reads
+its fonts and rasterises its text and icons with it.
 
 ```sh
 zig build                              # every app's native library, in zig-out/lib/

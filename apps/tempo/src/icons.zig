@@ -1,10 +1,12 @@
 //! Studio-grade, optically centered vector icons rasterised once at startup into the shared R8
-//! atlas using `raster.zig`'s analytical coverage. Every icon lives on a 24×24 optical grid and
-//! unions its strokes/contours with `@max` coverage — zero overlapping translucent double-blending,
+//! atlas using zui's coverage rasteriser (`zui.draw.Raster`, from font-rs). Every icon lives on
+//! a 24×24 optical grid and unions its strokes/contours with `@max` coverage — zero overlapping translucent double-blending,
 //! zero crude stick primitives, razor-sharp at any DPI.
 
 const std = @import("std");
-const Raster = @import("raster.zig").Raster;
+const Raster = @import("zui").draw.Raster;
+/// Curves drawn as finely as the text's (`Raster.fineness`; zui's default is 3).
+const fineness = @import("glass_upgrade.zig").quad_tolerance;
 
 pub const Id = enum(u8) {
     play,
@@ -196,6 +198,7 @@ const Ctx = struct {
 
     fn initRaster(c: *Ctx) Raster {
         var r: Raster = .init(c.acc, c.size, c.size);
+        r.fineness = fineness;
         r.y_up = false;
         r.scale = c.s;
         return r;

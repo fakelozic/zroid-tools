@@ -3,8 +3,8 @@
 A focus timer and task list for Android, written in Zig 0.17.1 and drawn entirely on the GPU.
 
 Tempo started in [zui](https://github.com/fakelozic/zui) as a spike, to try out on real phones what
-zui's Android backend and GPU painter will need. It moved here once people started using it. Its
-text code started from zui's `font.zig`.
+zui's Android backend and GPU painter will need. It moved here once people started using it. It
+reads its fonts and rasterises its text and icons with zui (see [Text](#text)).
 
 ## What it shows
 
@@ -102,6 +102,26 @@ from EGL frame timestamps). The perf panel shows both against it. Other switches
 `debug.tempo.nohint 1` turns off the performance hints (`src/hint.zig`), and
 `debug.tempo.cores 0-5` keeps the frame thread on those cores.
 
+## Text
+
+`src/text.zig` bakes every style once, when the window first appears, into one R8 texture that the
+icons share, and then draws each string as glyph instances in the frame's single draw call.
+
+- **From zui** (`zui.text`, `zui.draw`): reading the TrueType fonts (character map, advances,
+  ascender and descender, outlines), GPOS pair kerning, the widest digit for tabular figures,
+  UTF-8 decoding (a bad byte is one U+FFFD), and the coverage rasteriser for glyphs and icons.
+  Layout follows zui's rules: kerning, letter spacing, tabular digits centred in the widest
+  digit's width and never kerned (so the timer keeps one width as it counts), and a "…" kerned
+  against the text it ends; when not even "…" fits, nothing is drawn.
+- **Tempo's own:** the twelve styles, the atlas (glyphs at whole device pixels, four quarter-pixel
+  phases for the interface sizes, curves cut finer than zui's default), cap heights, a fixed
+  character set (Latin, plus · – — … • × → ’ “ ” °) with "?" for anything else, tracking between
+  letters only, and no space before a "…".
+- **Fast:** zui's own `text.measure` reads the font tables for every character. Tempo reads them
+  once, through zui, into tables per face (glyph, advance and kerning for each pair of its
+  characters) and lays text out from those. Tests check the widths, positions and cuts against
+  `zui.text.measure`, `zui.text.Pen` and `zui.text.fit`, bit for bit.
+
 ## Layout
 
 | File | What it is |
@@ -111,7 +131,7 @@ from EGL frame timestamps). The perf panel shows both against it. Other switches
 | `src/ui.zig` | the Focus and Tasks screens, immediate mode |
 | `src/gpu.zig` | EGL and OpenGL ES 3.2: the instanced shape shader and the blur |
 | `src/glass_upgrade.zig` | frosted-glass shaders, material tokens and the sharpness fixes |
-| `src/text.zig`, `src/font.zig`, `src/raster.zig` | fonts, glyph rasterising and the text atlas |
+| `src/text.zig` | the text atlas, measuring, cutting with "…" and drawing, on zui's fonts |
 | `src/icons.zig` | vector icons, rasterised into the atlas at startup |
 | `src/theme.zig`, `src/color.zig` | the three themes (Paper, Dark, Frosted) and OKLab colour mixing |
 | `src/motion.zig` | springs, rubber-band scrolling and velocity tracking |
@@ -132,8 +152,9 @@ from EGL frame timestamps). The perf panel shows both against it. Other switches
 
 ## Third-party code
 
-- `src/raster.zig`: a Zig port of font-rs's rasteriser, under the Apache License 2.0 (the notice
-  is in the file; the full text is in [THIRD_PARTY.md](../../THIRD_PARTY.md)).
+- zui (<https://github.com/fakelozic/zui>, MIT), at the commit the repo's `build.zig.zon` names:
+  its font reader, and its rasteriser, a Zig port of font-rs under the Apache License 2.0 (the
+  notice is in zui's `src/draw/raster.zig`; the full text is in [THIRD_PARTY.md](../../THIRD_PARTY.md)).
 - `third_party/sqlite3.c`, `sqlite3.h`: the SQLite 3.55.0 amalgamation, in the public domain.
 - `src/fonts/Inter-*.ttf`, `InterDisplay-Light.ttf`: Inter, under the SIL Open Font License
   (`src/fonts/LICENSE-Inter.txt`).

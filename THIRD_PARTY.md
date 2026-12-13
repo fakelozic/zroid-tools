@@ -5,10 +5,12 @@ licences. Each is listed here with where it lives in this repository.
 
 ## Tempo (`apps/tempo`)
 
-- **font-rs rasteriser (Apache License 2.0):** `apps/tempo/src/raster.zig`, a Zig port of
-  font-rs (<https://github.com/raphlinus/font-rs>, `src/raster.rs` and `src/accumulate.rs`,
-  Copyright 2015 Google Inc.), the same port as zui's `src/draw/raster.zig`. The changes are
-  listed at the top of the file. The full licence text is at the end of this file.
+- Tempo reads its fonts and rasterises its glyphs and icons with zui (MIT,
+  <https://github.com/fakelozic/zui>, at the commit `build.zig.zon` names). zui's rasteriser,
+  `src/draw/raster.zig`, is a Zig port of font-rs (Apache License 2.0,
+  <https://github.com/raphlinus/font-rs>, `src/raster.rs` and `src/accumulate.rs`, Copyright
+  2015 Google Inc.), with its changes listed at the top of that file. The full licence text is at
+  the end of this file.
 - **SQLite 3.55.0 (public domain):** `apps/tempo/third_party/sqlite3.c` and `sqlite3.h`,
   unchanged, from <https://sqlite.org>.
 - **Inter (SIL Open Font License 1.1):** `apps/tempo/src/fonts/Inter-*.ttf` and
@@ -28,7 +30,7 @@ licences. Each is listed here with where it lives in this repository.
 ## The kit (`shared/android/kit`)
 
 - **font-rs rasteriser (Apache License 2.0):** `shared/android/kit/raster.zig`, the same port as
-  Tempo's (above).
+  zui's `src/draw/raster.zig` (above).
 - **Inter (SIL Open Font License 1.1):** `shared/android/kit/fonts/Inter-*.ttf` and
   `InterDisplay-Light.ttf`, licence in `shared/android/kit/fonts/LICENSE-Inter.txt`.
 
