@@ -25,6 +25,9 @@ const library = @import("library.zig");
 const shutter = @import("shutter.zig");
 const light = @import("light.zig");
 const layout_mod = @import("layout.zig");
+const Flip = @import("flip.zig").Flip;
+/// A change of camera that closes one and opens another.
+const Switch = enum { flip, raw };
 const Layout = layout_mod.Layout;
 
 pub const id_events = 1;
@@ -119,6 +122,10 @@ pub const App = struct {
     relock_by: u64 = 0,
     /// The picture dims until then: a photo was taken. (Nothing to do with the lamp.)
     flash_until: u64 = 0,
+    /// The camera is changing: the last picture, blurred, covers the wait for the next one.
+    cover: ?Flip = null,
+    /// A change of camera waiting for the old picture to blur (see `flip.zig`).
+    switching: ?Switch = null,
     first_frame_shown: bool = false,
     /// The accelerometer, for which way up the phone is held.
     sensors: ?*c.ASensorEventQueue = null,
@@ -221,6 +228,8 @@ pub const App = struct {
                 self.draw();
             },
             .window_destroyed => {
+                self.finishSwitch(true);
+                self.cover = null;
                 self.cancelInput();
                 self.lightsOut();
                 self.gpu.dropFrames();
@@ -260,6 +269,9 @@ pub const App = struct {
                 if (self.first_frame_shown) if (self.env) |env| self.gallery.refresh(env);
             },
             .paused => {
+                // Closed below either way; it opens as chosen when back.
+                self.finishSwitch(false);
+                self.cover = null;
                 self.resumed = false;
                 self.timer = .{};
                 self.listen(false);
@@ -400,6 +412,7 @@ pub const App = struct {
             return;
         }
         self.gpu.setFrame(image);
+        if (self.cover) |*f| f.frame(log.now());
         // Nothing to draw while the screen is all white.
         if (!self.shot.fillsScreen()) self.dirty = true;
         self.frames_seen +%= 1;
@@ -922,10 +935,8 @@ pub const App = struct {
     fn toggleRaw(self: *App) void {
         self.settings.raw = !self.settings.raw;
         self.saveSettings();
-        if (self.resumed and self.allowed) {
-            self.closeCamera();
-            self.openCamera();
-        }
+        // A camera change already waiting opens with the new setting.
+        if (self.resumed and self.allowed and self.switching == null) self.change(.raw);
         self.feel(jni.Haptics.tick);
         self.dirty = true;
     }
@@ -933,12 +944,56 @@ pub const App = struct {
     /// Front camera to back, or back to front.
     fn flipCamera(self: *App) void {
         if (!self.resumed or !self.allowed) return;
-        self.closeCamera();
-        self.light = .off;
-        self.camera.front = !self.camera.front;
-        self.open = null;
-        self.openCamera();
+        // One change at a time; a RAW change waiting is taken in by the flip.
+        if (self.switching == .flip) return;
+        if (self.switching != null) self.switching = .flip else self.change(.flip);
         self.feel(jni.Haptics.click);
+        self.dirty = true;
+    }
+
+    /// Starts a change of camera: the picture on screen blurs first, then `finishSwitch`
+    /// changes the camera under it. Without a picture to blur it changes at once.
+    fn change(self: *App, what: Switch) void {
+        // A countdown or a lit photo stops now, not when the camera goes.
+        self.cancelInput();
+        self.coverChange();
+        self.switching = what;
+        if (self.cover == null) self.finishSwitch(true);
+    }
+
+    /// Makes the change of camera that is waiting, if any: `reopen` false only when the camera
+    /// closes anyway (it opens as chosen later).
+    fn finishSwitch(self: *App, reopen: bool) void {
+        const what = self.switching orelse return;
+        self.switching = null;
+        if (reopen) {
+            // Not `closeCamera`: a tap begun during the blur (the gallery, say) still counts.
+            // Photos, the timer and the flash were stopped when the change was asked for, and
+            // can't start while it waits.
+            self.motion.reset();
+            self.lightsOut();
+            self.gpu.dropFrames();
+            self.camera.close();
+        }
+        if (what == .flip) {
+            self.light = .off;
+            self.camera.front = !self.camera.front;
+            self.open = null;
+        }
+        if (reopen and self.resumed and self.allowed) self.openCamera();
+        if (self.cover) |*f| f.switchedAt(log.now());
+        self.dirty = true;
+    }
+
+    /// Keeps the picture on screen, to blur over the camera opening again. A change during a
+    /// change starts from the blur already on screen (and keeps the old picture if the new
+    /// camera hasn't shown one yet).
+    fn coverChange(self: *App) void {
+        const now = log.now();
+        const from: f32 = if (self.cover) |f| f.shown(now) else 0;
+        const kept = self.gpu.ready() and
+            self.gpu.snapshot(self.layout.preview, self.camera.orientation, self.camera.front);
+        if (kept or self.cover != null) self.cover = .init(now, from);
         self.dirty = true;
     }
 
@@ -959,8 +1014,10 @@ pub const App = struct {
 
     fn openGallery(self: *App) void {
         const env = self.env orelse return;
+        self.finishSwitch(true);
         self.cancelInput();
         self.lightsOut();
+        self.cover = null;
         self.listen(false);
         self.camera.pause();
         self.gallery.open(env, self.layout);
@@ -997,6 +1054,8 @@ pub const App = struct {
 
     fn pressShutter(self: *App) void {
         if (!self.resumed or !self.gpu.ready() or !self.camera.isOpen()) return;
+        // The camera is about to change: no photo from the one going.
+        if (self.switching != null) return;
         // One lit photo at a time, however often the shutter or a volume key is pressed.
         if (self.shot.active()) return;
         switch (self.timer.press(log.now())) {
@@ -1164,6 +1223,9 @@ pub const App = struct {
         };
         if (self.open == .focus and self.loupe_until != 0)
             next = @min(next orelse self.loupe_until, self.loupe_until);
+        if (self.cover) |f| if (f.next(now)) |at| {
+            next = @min(next orelse at, at);
+        };
         if (self.touch) |t| {
             if (t.on == .preview and !t.moved and !t.held and self.open != .focus) {
                 const at = t.at + long_press_ns;
@@ -1198,6 +1260,13 @@ pub const App = struct {
             .capture => self.shoot(true),
         }
         self.lightTick(now);
+        if (self.switching != null and (self.cover == null or self.cover.?.switchDue(now))) self.finishSwitch(true);
+        if (self.cover) |f| {
+            if (f.done(now)) {
+                self.cover = null;
+                self.dirty = true;
+            } else if (f.moving(now)) self.dirty = true;
+        }
         if (self.flash_until != 0) {
             if (now >= self.flash_until) self.flash_until = 0;
             self.dirty = true;
@@ -1215,6 +1284,14 @@ pub const App = struct {
             self.shot.shown(log.now());
             return;
         }
+        const now = log.now();
+        // A change of camera: what it shows now. The new picture's blur is made before the
+        // screen is begun.
+        const flip: ?Flip.Look = if (self.cover) |f| f.look(now) else null;
+        const live_level: f32 = if (flip) |k| k.live orelse 0 else 0;
+        const show_live = if (flip) |k| k.live != null else true;
+        const live_blurred = self.gallery.view == .closed and show_live and live_level > 0 and
+            self.gpu.blurLive(l.preview, self.camera.orientation, self.camera.front);
         const lit = self.screenLit();
         const look = if (lit) overlay.bright else overlay.dark;
         self.gpu.begin(if (self.gallery.view == .closed) look.paper else overlay.dark.paper);
@@ -1224,12 +1301,14 @@ pub const App = struct {
             return;
         }
         const texel = [2]f32{ 1.0 / @as(f32, camera_mod.preview_w), 1.0 / @as(f32, camera_mod.preview_h) };
-        self.gpu.drawFrame(l.preview, self.camera.orientation, texel, .{
+        const radius: f32 = if (lit) 20 * l.dp else 0;
+        if (show_live and live_level < 1) self.gpu.drawFrame(l.preview, self.camera.orientation, texel, .{
             .peaking = self.open == .focus,
             .mirror = self.camera.front,
-            .radius = if (lit) 20 * l.dp else 0,
+            .radius = radius,
         });
-        const now = log.now();
+        if (live_blurred) self.gpu.drawBlurred(.live, l.preview, radius, 1, live_level, true);
+        if (flip) |k| if (k.old) |o| self.gpu.drawBlurred(.old, l.preview, radius, o.alpha, o.blur, false);
         const flash = @as(f32, @floatFromInt(self.flash_until -| now)) / flash_ns;
         if (flash > 0) self.gpu.shape(l.preview, if (lit) 20 * l.dp else 0, 0, .{ 0, 0, 0, 0.75 * flash });
         if (self.settings.grid) overlay.grid(&self.gpu, l.preview, l.dp);

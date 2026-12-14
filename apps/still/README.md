@@ -46,7 +46,10 @@ own until zui has an Android layer.
     noise profile in the file.
   - Raw editors develop it: Lightroom, darktable, RawTherapee, Snapseed.
 - **Front and back camera**, using the button right of the shutter. The front camera's live
-  picture is mirrored; saved photos aren't.
+  picture is mirrored; saved photos aren't. A flip hides the camera's own wait (about 0.4 s on
+  the Phone (2a)): the picture blurs at once, the camera changes under the blur, and the new
+  camera's first frame takes over and sharpens. About 0.85 s from tap to a sharp picture.
+  Turning RAW on or off does the same, since it reopens the camera.
 - **Its own gallery**, from the button left of the shutter. It shows only photos still took,
   newest first.
   - Swipe between photos, pinch to zoom, or double-tap to zoom to 100% and check focus.
@@ -128,6 +131,7 @@ To read the app's log: `adb logcat -s still`
 | `src/main.zig` | Android's callbacks, handed to the app's thread |
 | `src/app.zig` | the app's thread: events, touch, drawing, the camera screen |
 | `src/layout.zig` | viewfinder, magnifier and touch geometry, including system bar and cutout insets |
+| `src/flip.zig` | the blur that covers a change of camera: its timing (tested on the PC) |
 | `src/shutter.zig` | self-timer, cancellation and looper deadlines |
 | `src/light.zig` | flash, torch and screen light: what each camera offers, and when a photo may start |
 | `src/low_light.zig` | Motion check and low-light exposure selection |

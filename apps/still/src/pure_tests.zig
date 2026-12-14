@@ -2,6 +2,7 @@
 
 test {
     _ = @import("dng.zig");
+    _ = @import("flip.zig");
     _ = @import("layout.zig");
     _ = @import("light.zig");
     _ = @import("low_light.zig");

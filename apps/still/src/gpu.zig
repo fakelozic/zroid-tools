@@ -25,6 +25,34 @@ pub const FrameStyle = struct {
     mirror: bool = false,
 };
 
+/// A texture that can be drawn into.
+const Target = struct {
+    fbo: c.GLuint = 0,
+    texture: c.GLuint = 0,
+    w: i32 = 0,
+    h: i32 = 0,
+};
+
+/// One picture at each blur level of `flip.zig` (0 sharp .. 3 fully blurred), standing upright
+/// (their top row last). Each level about triples the blur of the one before, so blending two
+/// neighbours reads as a blur between them rather than two pictures over each other.
+pub const Blurred = struct {
+    /// Half size, with mipmaps for the way down.
+    sharp: Target = .{},
+    /// An eighth, blurred once (about 14 screen pixels).
+    light: Target = .{},
+    /// A sixteenth, blurred to about 48 screen pixels.
+    medium: Target = .{},
+    /// A sixteenth, blurred to about 110 screen pixels: colours and light, no detail.
+    heavy: Target = .{},
+    /// Scratch for the passes at each size.
+    scratch8: Target = .{},
+    scratch16: Target = .{},
+    ready: bool = false,
+
+    pub const Which = enum { old, live };
+};
+
 /// A camera buffer and the EGL image made from it.
 const Wrapped = struct {
     buffer: *c.AHardwareBuffer,
@@ -68,8 +96,16 @@ pub const Gpu = struct {
     image_radius: c.GLint = 0,
     image_alpha: c.GLint = 0,
     image_angle: c.GLint = 0,
+    blur_prog: c.GLuint = 0,
+    blur_screen: c.GLint = 0,
+    blur_rect: c.GLint = 0,
+    blur_step: c.GLint = 0,
     frame_texture: c.GLuint = 0,
     meter_fbo: c.GLuint = 0,
+    /// A change of camera: the last picture kept, and the new camera's picture, each at every
+    /// blur level.
+    old: Blurred = .{},
+    live: Blurred = .{},
     meter_texture: c.GLuint = 0,
 
     /// The live frame on screen, held until the next replaces it.
@@ -182,6 +218,11 @@ pub const Gpu = struct {
         self.image_alpha = c.glGetUniformLocation(self.image_prog, "alpha");
         self.image_angle = c.glGetUniformLocation(self.image_prog, "angle");
 
+        self.blur_prog = try program(vertex_shader, blur_fragment);
+        self.blur_screen = c.glGetUniformLocation(self.blur_prog, "screen");
+        self.blur_rect = c.glGetUniformLocation(self.blur_prog, "rect");
+        self.blur_step = c.glGetUniformLocation(self.blur_prog, "dir");
+
         c.glGenTextures(1, &self.frame_texture);
         c.glBindTexture(TEXTURE_EXTERNAL, self.frame_texture);
         c.glTexParameteri(TEXTURE_EXTERNAL, c.GL_TEXTURE_MIN_FILTER, c.GL_LINEAR);
@@ -265,6 +306,124 @@ pub const Gpu = struct {
         c.glUniform1i(self.preview_mirror, @intFromBool(style.mirror));
         c.glActiveTexture(c.GL_TEXTURE0);
         c.glBindTexture(TEXTURE_EXTERNAL, self.frame_texture);
+        c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
+    }
+
+    /// Keeps the live frame as `drawFrame` would show it in `r`, at every blur level: the old
+    /// picture that covers a change of camera. False when there's no frame to keep (what was
+    /// kept before stays).
+    pub fn snapshot(self: *Gpu, r: Rect, degrees: i32, mirror: bool) bool {
+        return self.blurInto(&self.old, r, degrees, mirror);
+    }
+
+    /// The same for the new camera's picture, each frame while it sharpens. Call it before
+    /// drawing on the screen begins: a tiled GPU then needn't save and reload the half-drawn
+    /// screen.
+    pub fn blurLive(self: *Gpu, r: Rect, degrees: i32, mirror: bool) bool {
+        return self.blurInto(&self.live, r, degrees, mirror);
+    }
+
+    fn blurInto(self: *Gpu, b: *Blurred, r: Rect, degrees: i32, mirror: bool) bool {
+        if (self.frame == null or self.surface == null or r.w < 1 or r.h < 1) return false;
+        const w = self.width;
+        const h = self.height;
+        defer {
+            c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
+            self.width = w;
+            self.height = h;
+            c.glViewport(0, 0, @intFromFloat(w), @intFromFloat(h));
+        }
+        // Each pass covers its whole target with opaque pixels, so nothing needs clearing.
+        const half = self.target(&b.sharp, r.w / 2, r.h / 2, true);
+        self.drawFrame(half, degrees, .{ 0, 0 }, .{ .mirror = mirror });
+        c.glBindTexture(c.GL_TEXTURE_2D, b.sharp.texture);
+        c.glGenerateMipmap(c.GL_TEXTURE_2D);
+        // Down to an eighth through the mipmaps, then a blur each way.
+        const eighth = self.target(&b.light, r.w / 8, r.h / 8, false);
+        _ = self.target(&b.scratch8, r.w / 8, r.h / 8, false);
+        self.into(&b.light);
+        self.photo(b.sharp.texture, eighth, upright, 0, 1, 0);
+        self.blurBoth(&b.light, &b.scratch8, eighth, 1);
+        // Half that again (each pixel the mean of four), blurred to the medium level, and the
+        // heavy one from there: three times the medium blur in all.
+        const sixteenth = self.target(&b.medium, r.w / 16, r.h / 16, false);
+        _ = self.target(&b.scratch16, r.w / 16, r.h / 16, false);
+        _ = self.target(&b.heavy, r.w / 16, r.h / 16, false);
+        self.into(&b.medium);
+        self.photo(b.light.texture, sixteenth, upright, 0, 1, 0);
+        self.blurBoth(&b.medium, &b.scratch16, sixteenth, 3);
+        self.into(&b.heavy);
+        self.photo(b.medium.texture, sixteenth, upright, 0, 1, 0);
+        self.blurBoth(&b.heavy, &b.scratch16, sixteenth, 13);
+        b.ready = true;
+        return true;
+    }
+
+    /// Blurs `t` across and down `times` times, through `scratch` (the same size), back into `t`.
+    /// Each time widens the blur's sigma by about 1.7 texels (sigmas add as squares).
+    fn blurBoth(self: *Gpu, t: *const Target, scratch: *const Target, r: Rect, times: usize) void {
+        for (0..times) |_| {
+            self.into(scratch);
+            self.blurPass(t.texture, r, .{ 1 / r.w, 0 });
+            self.into(t);
+            self.blurPass(scratch.texture, r, .{ 0, 1 / r.h });
+        }
+    }
+
+    /// A kept picture in `r`, `blur` levels blurred (0..3), `alpha` of it showing. `over_live`: the
+    /// live frame is already drawn there and stands in for level 0, which is then left out.
+    pub fn drawBlurred(self: *Gpu, which: Blurred.Which, r: Rect, radius: f32, alpha: f32, blur: f32, over_live: bool) void {
+        const b = switch (which) {
+            .old => &self.old,
+            .live => &self.live,
+        };
+        if (!b.ready or alpha <= 0) return;
+        const levels = [4]c.GLuint{ b.sharp.texture, b.light.texture, b.medium.texture, b.heavy.texture };
+        const level = std.math.clamp(blur, 0, 3);
+        const i: usize = @min(@as(usize, @intFromFloat(@floor(level))), 2);
+        const frac = level - @as(f32, @floatFromInt(i));
+        // The sharper of the two neighbours underneath, the blurrier faded in over it.
+        if (frac < 1 and !(i == 0 and over_live)) self.photo(levels[i], r, upright, radius, alpha, 0);
+        if (frac > 0) self.photo(levels[i + 1], r, upright, radius, alpha * frac, 0);
+    }
+
+    /// `t`, `w` by `h` (made or remade to that size), bound to draw into. The rect that fills it.
+    fn target(self: *Gpu, t: *Target, w: f32, h: f32, mipmaps: bool) Rect {
+        const iw: i32 = @max(8, @as(i32, @intFromFloat(@round(w))));
+        const ih: i32 = @max(8, @as(i32, @intFromFloat(@round(h))));
+        if (t.fbo == 0 or t.w != iw or t.h != ih) {
+            if (t.texture == 0) c.glGenTextures(1, &t.texture);
+            if (t.fbo == 0) c.glGenFramebuffers(1, &t.fbo);
+            c.glBindTexture(c.GL_TEXTURE_2D, t.texture);
+            c.glTexImage2D(c.GL_TEXTURE_2D, 0, c.GL_RGBA8, iw, ih, 0, c.GL_RGBA, c.GL_UNSIGNED_BYTE, null);
+            c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MIN_FILTER, if (mipmaps) c.GL_LINEAR_MIPMAP_LINEAR else c.GL_LINEAR);
+            c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_MAG_FILTER, c.GL_LINEAR);
+            c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_S, c.GL_CLAMP_TO_EDGE);
+            c.glTexParameteri(c.GL_TEXTURE_2D, c.GL_TEXTURE_WRAP_T, c.GL_CLAMP_TO_EDGE);
+            c.glBindFramebuffer(c.GL_FRAMEBUFFER, t.fbo);
+            c.glFramebufferTexture2D(c.GL_FRAMEBUFFER, c.GL_COLOR_ATTACHMENT0, c.GL_TEXTURE_2D, t.texture, 0);
+            t.w = iw;
+            t.h = ih;
+        }
+        self.into(t);
+        return .{ .x = 0, .y = 0, .w = @floatFromInt(iw), .h = @floatFromInt(ih) };
+    }
+
+    fn into(self: *Gpu, t: *const Target) void {
+        c.glBindFramebuffer(c.GL_FRAMEBUFFER, t.fbo);
+        c.glViewport(0, 0, t.w, t.h);
+        self.width = @floatFromInt(t.w);
+        self.height = @floatFromInt(t.h);
+    }
+
+    /// One way of a Gaussian blur: `texture` drawn into `r`, `step` (texture units) apart.
+    fn blurPass(self: *Gpu, texture: c.GLuint, r: Rect, step: [2]f32) void {
+        c.glUseProgram(self.blur_prog);
+        c.glUniform2f(self.blur_screen, self.width, self.height);
+        c.glUniform4f(self.blur_rect, r.x, r.y, r.w, r.h);
+        c.glUniform2f(self.blur_step, step[0], step[1]);
+        c.glActiveTexture(c.GL_TEXTURE0);
+        c.glBindTexture(c.GL_TEXTURE_2D, texture);
         c.glDrawArrays(c.GL_TRIANGLE_STRIP, 0, 4);
     }
 
@@ -485,6 +644,10 @@ pub const Gpu = struct {
     }
 };
 
+/// A texture drawn into stands upright with its top row last (GL's rows go up): sample it with
+/// its top at v = 1.
+const upright = [4]f32{ 0, 1, 1, 0 };
+
 const vertex_shader =
     \\#version 300 es
     \\layout(location = 0) in vec2 corner;
@@ -553,6 +716,25 @@ const preview_fragment =
     \\        alpha = clamp(0.5 - d, 0.0, 1.0);
     \\    }
     \\    color = vec4(rgb * alpha, alpha);
+    \\}
+;
+
+// A 9-tap Gaussian (sigma about 2 texels) along `dir`, in five fetches: the outer pairs are each
+// read between their two texels, where linear filtering mixes them in the right amounts.
+const blur_fragment =
+    \\#version 300 es
+    \\precision highp float;
+    \\uniform sampler2D img;
+    \\uniform vec2 dir;
+    \\in vec2 at;
+    \\in vec2 px;
+    \\out vec4 outColor;
+    \\void main() {
+    \\    vec2 uv = vec2(at.x, 1.0 - at.y);
+    \\    vec4 sum = texture(img, uv) * 0.2270270270;
+    \\    sum += (texture(img, uv + dir * 1.3846153846) + texture(img, uv - dir * 1.3846153846)) * 0.3162162162;
+    \\    sum += (texture(img, uv + dir * 3.2307692308) + texture(img, uv - dir * 3.2307692308)) * 0.0702702703;
+    \\    outColor = sum;
     \\}
 ;
 

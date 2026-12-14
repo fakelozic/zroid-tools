@@ -567,6 +567,61 @@ test "a dim, steady scene still gets its lower ISO without light, and not with f
     try testing.expect(phone.photos.items[1].iso >= normal - 1);
 }
 
+test "a flip blurs the picture first, changes camera under the blur, then sharpens the new one" {
+    try start();
+    defer stop();
+    try tap(app.layout.switch_x, app.layout.shutter_y);
+    // The old camera still runs while its picture blurs: no photo from it now.
+    try testing.expect(!app.camera.front and app.camera.isOpen());
+    try testing.expect(app.switching == .flip and app.cover != null);
+    const f = app.cover.?;
+    try testing.expect(f.from == 0 and f.switched == null);
+    const photos = phone.photos.items.len;
+    try press();
+    try run(300);
+    try testing.expectEqual(photos, phone.photos.items.len);
+    // Blurred: the other camera, its picture on its way.
+    try testing.expect(app.camera.front and app.switching == null);
+    try testing.expect(app.cover.?.switched != null);
+    try run(900);
+    try testing.expect(app.camera.isOpen() and app.cover == null);
+    try testing.expect(!phone.all_white);
+    // A second tap while the first waits for its blur does nothing more.
+    try tap(app.layout.switch_x, app.layout.shutter_y);
+    try tap(app.layout.switch_x, app.layout.shutter_y);
+    try run(1200);
+    try testing.expect(!app.camera.front and app.cover == null);
+    // RAW waiting, then a flip: one change, with both.
+    const raw = app.settings.raw;
+    try tap(app.layout.raw_x, app.layout.buttons_y);
+    try tap(app.layout.switch_x, app.layout.shutter_y);
+    try run(1200);
+    try testing.expect(app.camera.front and app.settings.raw != raw and app.camera.raw_on == app.settings.raw);
+    // A camera that sends nothing is given up on, so the controls are never left behind a blur.
+    phone.refuse_repeating = true;
+    try tap(app.layout.switch_x, app.layout.shutter_y);
+    try testing.expect(app.cover != null);
+    try run(3500);
+    try testing.expect(app.cover == null);
+    phone.refuse_repeating = false;
+    // Leaving while the change waits: it is made, and the other camera opens when back.
+    const front = app.camera.front;
+    try tap(app.layout.switch_x, app.layout.shutter_y);
+    toBack();
+    try run(100);
+    try testing.expect(app.cover == null and app.switching == null and app.camera.front != front);
+    toFront();
+    try run(900);
+    try testing.expect(app.camera.isOpen() and app.camera.front != front);
+    // Into the gallery the same; a tap that spans the switch still counts.
+    try tap(app.layout.switch_x, app.layout.shutter_y);
+    try tap(app.layout.thumb_x, app.layout.shutter_y);
+    try testing.expect(app.gallery.view != .closed);
+    try testing.expect(app.cover == null and app.switching == null and app.camera.front == front);
+    try key(c.AKEYCODE_BACK);
+    try run(900);
+}
+
 test "an idle light costs the looper nothing" {
     try start();
     defer stop();
