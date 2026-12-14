@@ -11,16 +11,18 @@ engine.
   themselves at the end, and implicit multiplication works (`2π`, `2(3)`, `3√(4)`).
 - Percent works the way people use it: `200 + 10%` is 220, and `50%` is 0.5.
 - An optional left column adds π, xʸ, √, x² and ±.
-- Keys act as soon as they go down, with a haptic tick down and up. `=` moves the sum up into the
+- Keys act as soon as they go down, with a haptic tick down and up. The sheet's **Vibration**
+  switch turns every haptic off (they also follow the phone's own touch-feedback setting). `=` moves the sum up into the
   history as the answer rises into its place.
 - Two looks in the sheet, each light, dark or following the system:
   - **Quiet**: no key faces, only light Inter labels, and a solid papaya `=`. A press lights the
     label and gathers dots round it.
   - **Dot**: tiles with continuous corners, JetBrains Mono digits and a red `=`. A press runs
     light out from the finger inside the tile.
-- Clear in the sheet dissolves the history in dots, with six seconds to undo it.
-- The history, the sum being typed and the look are kept between runs, in one small file replaced
-  whole.
+- Clear in the sheet dissolves the history in dots, with six seconds to undo it. Holding AC for
+  two seconds does the same (sliding off the key calls it off).
+- The history, the sum being typed, the look and the vibration switch are kept between runs, in
+  one small file replaced whole.
 
 ```sh
 zig build test-calculator                      # the engine, history file, looks and scenes, on the PC

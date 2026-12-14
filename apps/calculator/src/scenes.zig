@@ -43,6 +43,7 @@ pub const scenes = [_]Scene{
     .{ .name = "dot-undo", .look = .dot, .run = clearDone },
     .{ .name = "quiet-undo", .run = clearDone },
     .{ .name = "rail-opening", .run = railMid },
+    .{ .name = "dot-hold-ac", .look = .dot, .run = holdAcMid },
 };
 
 /// One scene being played.
@@ -139,6 +140,18 @@ fn clearMid(p: *Play) !void {
 fn clearDone(p: *Play) !void {
     try clear(p);
     try p.wait(1500);
+}
+
+/// AC held down at its middle for `t` ms (and still held).
+fn holdAc(p: *Play, t: u64) !void {
+    const c = p.geo().cell(0);
+    p.h.press(c.x + c.w / 2, c.y + c.h / 2);
+    try p.frame();
+    try p.wait(t);
+}
+
+fn holdAcMid(p: *Play) !void {
+    try holdAc(p, 2000 + 390);
 }
 
 fn railMid(p: *Play) !void {
@@ -244,4 +257,96 @@ test "Undo after Clear puts the cleared sums back before the ones worked out sin
     try std.testing.expectEqual(@as(f64, 5), items[4].value);
     try std.testing.expectEqual(@as(f64, 9), items[5].value);
     try std.testing.expectEqual(@as(usize, 0), app.undo.items().len);
+}
+
+/// Plays a scene for a test, with the haptics counted.
+fn playCounted(scene: Scene, h: *Harness, app: *screen.App, felt: *u32) !Play {
+    const fonts = &test_fonts;
+    try play(std.testing.allocator, scene, h, fonts, app);
+    return .{ .h = h, .app = app, .env = .{ .insets = insets, .night = scene.night, .felt = felt } };
+}
+
+var test_fonts: zui.text.Fonts = undefined;
+
+test "holding AC two seconds clears the history, to be undone; a shorter hold or sliding off doesn't" {
+    test_fonts = fonts_mod.make();
+    var h: Harness = undefined;
+    var app: screen.App = undefined;
+    var felt: u32 = 0;
+    var p = try playCounted(.{ .name = "t" }, &h, &app, &felt);
+    defer h.deinit();
+    defer app.deinit();
+    const c = p.geo().cell(0);
+
+    // Let go after a second and a half: only the sum is cleared.
+    try holdAc(&p, 1500);
+    p.h.release(c.x + c.w / 2, c.y + c.h / 2);
+    try p.frame();
+    try p.wait(1000);
+    try std.testing.expectEqual(@as(usize, 0), app.saved.calc.len);
+    try std.testing.expectEqual(@as(usize, 4), app.hist.items().len);
+
+    // Slid off the key: called off.
+    try holdAc(&p, 500);
+    p.h.move(c.x + c.w / 2, c.y - c.h);
+    try p.frame();
+    try p.wait(2000);
+    p.h.release(c.x + c.w / 2, c.y - c.h);
+    try p.frame();
+    try std.testing.expectEqual(@as(usize, 4), app.hist.items().len);
+
+    // Held on: at two seconds it clears, once, felt, with Undo offered.
+    const before = felt;
+    try holdAc(&p, 1990);
+    try std.testing.expectEqual(@as(usize, 4), app.hist.items().len);
+    try p.wait(20);
+    try std.testing.expectEqual(@as(usize, 0), app.hist.items().len);
+    try std.testing.expectEqual(@as(usize, 4), app.undo.items().len);
+    try std.testing.expectEqual(before + 2, felt); // the press, then the clear
+    try p.wait(1000);
+    p.h.release(c.x + c.w / 2, c.y + c.h / 2);
+    try p.frame();
+    const undo = try p.h.handle("undo");
+    try p.tap(undo.rect.x + undo.rect.w / 2, undo.rect.y + undo.rect.h / 2);
+    try p.wait(1000);
+    try std.testing.expectEqual(@as(usize, 4), app.hist.items().len);
+
+    // With nothing to clear a long hold does nothing more than AC.
+    app.hist.clear();
+    const quiet = felt;
+    try holdAc(&p, 2500);
+    try std.testing.expectEqual(quiet + 1, felt);
+    try std.testing.expect(app.toast_at == null);
+}
+
+test "the Vibration switch silences every haptic, and is felt as it comes back on" {
+    test_fonts = fonts_mod.make();
+    var h: Harness = undefined;
+    var app: screen.App = undefined;
+    var felt: u32 = 0;
+    var p = try playCounted(.{ .name = "t" }, &h, &app, &felt);
+    defer h.deinit();
+    defer app.deinit();
+
+    try p.key(13);
+    try std.testing.expectEqual(@as(u32, 2), felt); // down and up
+
+    try openSheet(&p);
+    const row = try p.h.handle("vibrate");
+    try p.tap(row.rect.x + row.rect.w / 2, row.rect.y + row.rect.h / 2);
+    try p.settle();
+    try std.testing.expect(!app.saved.settings.vibrate);
+    try std.testing.expectEqual(@as(u32, 2), felt);
+    // Every other haptic is quiet too: a look tile, the keys.
+    const tile = try p.h.handle("tile1");
+    try p.tap(tile.rect.x + tile.rect.w / 2, tile.rect.y + tile.rect.h / 2);
+    try std.testing.expectEqual(@import("theme.zig").Look.dot, app.saved.settings.look);
+    try p.tap(row.rect.x + row.rect.w / 2, row.rect.y + row.rect.h / 2);
+    try std.testing.expect(app.saved.settings.vibrate);
+    try std.testing.expectEqual(@as(u32, 3), felt);
+    try p.tap(row.rect.x + row.rect.w / 2, row.rect.y + row.rect.h / 2);
+    screen.back(&app);
+    try p.settle();
+    try p.key(13);
+    try std.testing.expectEqual(@as(u32, 3), felt);
 }

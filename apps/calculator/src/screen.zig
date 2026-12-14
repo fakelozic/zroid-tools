@@ -4,7 +4,9 @@
 //! sheet for the look. Every size here is the prototype's, in logical pixels; `u` is a key cell's
 //! shorter side.
 //!
-//! Keys act when they go down (the prototype's `pointerdown`), with a haptic tick down and up.
+//! Keys act when they go down (the prototype's `pointerdown`), with a haptic tick down and up
+//! (the sheet's Vibration switch turns every haptic off). Holding AC for two seconds clears the
+//! history, as the sheet's Clear does.
 //! Quiet lights the label and gathers dots round it; Dot runs light out from the finger inside the
 //! tile. = moves the sum up into the history as the answer rises into its place. Clear in the
 //! sheet dissolves the history in dots, with six seconds to undo it.
@@ -169,6 +171,10 @@ const main_count = 20;
 const keypad_share = 0.49;
 /// How long a press's light lasts.
 const press_ms = 300;
+/// How long AC is held to clear the history.
+const hold_clear_ms = 2000;
+/// AC's place in `keys`.
+const ac_key = 0;
 
 // ── what the screen needs from Android ──────────────────────────────────────────────────────
 
@@ -181,8 +187,14 @@ pub const Env = struct {
     /// The system's dark theme is on.
     night: bool = true,
     host: ?*zui.android.Host = null,
+    /// The sheet's Vibration switch (`view` sets it from the settings).
+    vibrate: bool = true,
+    /// Tests count the haptics here.
+    felt: ?*u32 = null,
 
     fn feel(e: Env, h: zui.android.Haptic) void {
+        if (!e.vibrate) return;
+        if (e.felt) |n| n.* += 1;
         if (e.host) |x| x.feel(h);
     }
 };
@@ -227,6 +239,8 @@ pub const App = struct {
     scrim_t: Tween = .init(0, 260, ease_out),
     switch_bg: Tween = .init(0, 250, ease_out),
     switch_knob: Tween = .init(0, 250, settle),
+    feel_bg: Tween = .init(1, 250, ease_out),
+    feel_knob: Tween = .init(1, 250, settle),
     tile_on: [2]Tween = .{ .init(1, 250, ease_out), .init(0, 250, ease_out) },
     sky_t: Tween = .init(1, 420, ease),
     morph_t: Tween = .init(1, 450, settle),
@@ -242,6 +256,8 @@ pub const App = struct {
     lit_at: [key_count]u64 = @splat(0),
     /// A key held down in the home swipe's strip: it acts when the finger lifts (see `keypad`).
     held_low: [key_count]bool = @splat(false),
+    /// When AC went down, while it is held on its key: at `hold_clear_ms` the history clears.
+    ac_down: ?u64 = null,
 
     /// How far the history is scrolled up from its newest sum.
     scroll: motion.Track = .{ .tolerance = .pixels },
@@ -408,8 +424,10 @@ fn faded(c: Color, a: f32) Color {
 // ── the view ────────────────────────────────────────────────────────────────────────────────
 
 /// Draws the screen for `ui.time()` and acts on what the hand did.
-pub fn view(ui: *Ui, app: *App, env: Env) void {
+pub fn view(ui: *Ui, app: *App, given: Env) void {
     const settings = &app.saved.settings;
+    var env = given;
+    env.vibrate = settings.vibrate;
     const dark = app.dark(env);
     if (!app.settled) {
         app.settled = true;
@@ -418,6 +436,7 @@ pub fn view(ui: *Ui, app: *App, env: Env) void {
     app.look_t.set(ui, if (settings.look == .dot) 1 else 0, 0);
     app.dark_t.set(ui, if (dark) 1 else 0, 0);
     setRail(app, ui, settings.rail);
+    setSwitch(ui, &app.feel_bg, &app.feel_knob, settings.vibrate);
     setMode(app, ui, dark);
     if (env.host) |h| {
         h.lightBars(!dark);
@@ -459,6 +478,9 @@ fn settle_tracks(app: *App, dark: bool) void {
     app.rail_keys.jump(r);
     app.switch_bg.jump(r);
     app.switch_knob.jump(r);
+    const f: f32 = if (s.vibrate) 1 else 0;
+    app.feel_bg.jump(f);
+    app.feel_knob.jump(f);
     app.tile_on[0].jump(if (s.look == .quiet) 1 else 0);
     app.tile_on[1].jump(if (s.look == .dot) 1 else 0);
     app.sky_t.jump(d);
@@ -472,11 +494,16 @@ fn settle_tracks(app: *App, dark: bool) void {
 fn setRail(app: *App, ui: *Ui, on: bool) void {
     const v: f32 = if (on) 1 else 0;
     app.rail_t.set(ui, v, 0);
-    app.switch_bg.set(ui, v, 0);
-    app.switch_knob.set(ui, v, 0);
+    setSwitch(ui, &app.switch_bg, &app.switch_knob, on);
     // The column's keys fade out at once and in once it has opened most of the way.
     app.rail_keys.part.length = ms(if (on) 220 else 160);
     app.rail_keys.set(ui, v, if (on) 200 else 0);
+}
+
+fn setSwitch(ui: *Ui, bg: *Tween, knob: *Tween, on: bool) void {
+    const v: f32 = if (on) 1 else 0;
+    bg.set(ui, v, 0);
+    knob.set(ui, v, 0);
 }
 
 fn setMode(app: *App, ui: *Ui, dark: bool) void {
@@ -604,8 +631,10 @@ fn keypad(ui: *Ui, app: *App, env: Env, g: Geo) void {
                 }
                 env.feel(.press);
                 hitKey(ui, app, g, i, d.x, d.y);
+                if (i == ac_key) app.ac_down = ui.eventTime();
             },
             .release => {
+                if (i == ac_key) app.ac_down = null;
                 if (!app.held_low[i]) {
                     env.feel(.release);
                     continue;
@@ -615,9 +644,25 @@ fn keypad(ui: *Ui, app: *App, env: Env, g: Geo) void {
                 env.feel(.press);
                 hitKey(ui, app, g, i, d.x, d.y);
             },
-            .cancel => app.held_low[i] = false,
-            .move => {},
+            .cancel => {
+                app.held_low[i] = false;
+                if (i == ac_key) app.ac_down = null;
+            },
+            // Sliding off AC lets go of the hold.
+            .move => if (i == ac_key and !cell.contains(d.x, d.y)) {
+                app.ac_down = null;
+            },
         };
+    }
+    if (app.ac_down) |at| {
+        const due = at + ms(hold_clear_ms);
+        if (now >= due) {
+            app.ac_down = null;
+            if (app.hist.items().len > 0) {
+                env.feel(.long_press);
+                clearHistory(app, ui, 0);
+            }
+        } else ui.request(.{ .at = due });
     }
 
     const pal_now = currentPalette(app, ui);
@@ -1113,15 +1158,15 @@ fn toast(ui: *Ui, app: *App, env: Env, g: Geo, pal: *const theme.Palette) void {
     }
 }
 
-fn clearHistory(app: *App, ui: *Ui) void {
+/// Clears the history, to be undone for six seconds: what is shown dissolves after `delay_ms`.
+fn clearHistory(app: *App, ui: *Ui, delay_ms: u64) void {
     const n = app.hist.items().len;
     if (n == 0) return;
     app.hist.moveTo(&app.undo);
     app.toast_n = n;
     app.toast_at = ui.eventTime();
     app.toast_t.set(ui, 1, 0);
-    // The sheet gets out of the way first, then what is there dissolves.
-    app.wipe = .{ .at = ui.eventTime() + ms(220), .back = false };
+    app.wipe = .{ .at = ui.eventTime() + ms(delay_ms), .back = false };
     app.scroll.jump(0) catch {};
     app.save();
 }
@@ -1152,7 +1197,7 @@ fn sheet(ui: *Ui, app: *App, env: Env, g: Geo, pal: *const theme.Palette, quiet:
     const body_line = lineOf(ui, body);
     const opt_h = 7 + 28 + 7;
     const line_h = 10 + @max(6 + body_line + 6, body_line) + 10;
-    const sheet_h = 14 + 4 + head_line + 12 + 86 + 14 + opt_h + line_h + 26 + (g.win.h - g.safe.bottom());
+    const sheet_h = 14 + 4 + head_line + 12 + 86 + 14 + 2 * opt_h + line_h + 26 + (g.win.h - g.safe.bottom());
     const top = g.win.h - sheet_h * sheet_t;
     const inner: Rect = .{ .x = g.safe.x + 20, .y = top + 14, .w = @max(g.safe.w - 40, 0), .h = sheet_h - 14 };
     const col_w = @max(inner.w - 86 - 20, 0) / 2;
@@ -1163,8 +1208,8 @@ fn sheet(ui: *Ui, app: *App, env: Env, g: Geo, pal: *const theme.Palette, quiet:
         .{ .x = inner.right() - 86, .y = looks_y, .w = 86, .h = 86 },
     };
     const opt_y = looks_y + 86 + 14;
-    const sw: Rect = .{ .x = inner.right() - 2 - 46, .y = opt_y + 7, .w = 46, .h = 28 };
-    const line_y = opt_y + opt_h;
+    const feel_y = opt_y + opt_h;
+    const line_y = feel_y + opt_h;
     const clear_w = text.measure(ui.fonts, strong, "Clear");
     const clear_rect: Rect = .{ .x = inner.right() - 2 - clear_w - 12, .y = line_y, .w = clear_w + 14, .h = line_h };
     const dark = app.dark(env);
@@ -1212,11 +1257,25 @@ fn sheet(ui: *Ui, app: *App, env: Env, g: Geo, pal: *const theme.Palette, quiet:
             },
             else => {},
         };
+        const feel_rect: Rect = .{ .x = inner.x, .y = feel_y, .w = inner.w, .h = opt_h };
+        const hf = ui.handle("vibrate", feel_rect);
+        while (ui.dragged(hf)) |d| switch (d.phase) {
+            .release => if (feel_rect.contains(d.x, d.y)) {
+                settings.vibrate = !settings.vibrate;
+                // Turned on, it is felt at once; turned off, it is already quiet.
+                var now_env = env;
+                now_env.vibrate = settings.vibrate;
+                now_env.feel(.toggle_on);
+                app.save();
+            },
+            else => {},
+        };
         const hc = ui.handle("clear", clear_rect);
         while (ui.dragged(hc)) |d| switch (d.phase) {
             .release => if (clear_rect.contains(d.x, d.y)) {
                 openSheet(app, ui, env, false);
-                clearHistory(app, ui);
+                // The sheet gets out of the way first, then what is there dissolves.
+                clearHistory(app, ui, 220);
             },
             else => {},
         };
@@ -1236,15 +1295,21 @@ fn sheet(ui: *Ui, app: *App, env: Env, g: Geo, pal: *const theme.Palette, quiet:
     modeTile(ui, app, tiles[2]);
 
     element(ui, "options");
-    _ = text.addText(&ui.list, ui.fonts, body, inner.x + 2, opt_y + (opt_h - body_line) / 2, pal.ink, "Left column", null) catch |e| ui.fail(e);
-    const on_bg = app.switch_bg.get(ui);
-    const knob = app.switch_knob.get(ui);
-    box(ui, sw, .{ .radius = 14, .exponent = draw.circle_exponent, .fill = Color.hexAlpha(0x7f7f7f, 0.3).mix(pal.accent, on_bg) }, null);
-    const kx = sw.x + 3 + 18 * knob;
-    box(ui, .{ .x = kx, .y = sw.y + 3, .w = 22, .h = 22 }, .{ .radius = 11, .exponent = draw.circle_exponent, .fill = .white }, .{ .dy = 1, .blur = 3, .color = Color.black.withAlpha(0.3) });
+    switchRow(ui, inner, opt_y, opt_h, body, pal, "Left column", app.switch_bg.get(ui), app.switch_knob.get(ui));
+    element(ui, "vibrate");
+    switchRow(ui, inner, feel_y, opt_h, body, pal, "Vibration", app.feel_bg.get(ui), app.feel_knob.get(ui));
 
     _ = text.addText(&ui.list, ui.fonts, body, inner.x + 2, line_y + (line_h - body_line) / 2, pal.ink, "History", null) catch |e| ui.fail(e);
     _ = text.addText(&ui.list, ui.fonts, strong, inner.right() - 2 - clear_w, line_y + (line_h - body_line) / 2, pal.accent, "Clear", null) catch |e| ui.fail(e);
+}
+
+/// An option's words, and its switch at the right: `on_bg` and `knob` of the way to on.
+fn switchRow(ui: *Ui, inner: Rect, y: f32, h: f32, body: text.Style, pal: *const theme.Palette, words: []const u8, on_bg: f32, knob: f32) void {
+    _ = text.addText(&ui.list, ui.fonts, body, inner.x + 2, y + (h - lineOf(ui, body)) / 2, pal.ink, words, null) catch |e| ui.fail(e);
+    const sw: Rect = .{ .x = inner.right() - 2 - 46, .y = y + 7, .w = 46, .h = 28 };
+    box(ui, sw, .{ .radius = 14, .exponent = draw.circle_exponent, .fill = Color.hexAlpha(0x7f7f7f, 0.3).mix(pal.accent, on_bg) }, null);
+    const kx = sw.x + 3 + 18 * knob;
+    box(ui, .{ .x = kx, .y = sw.y + 3, .w = 22, .h = 22 }, .{ .radius = 11, .exponent = draw.circle_exponent, .fill = .white }, .{ .dy = 1, .blur = 3, .color = Color.black.withAlpha(0.3) });
 }
 
 /// A look's tile is that look: its background, one row of its keys (1 2 3 =) and its name in its

@@ -9,6 +9,7 @@
 //!     look quiet            quiet | dot
 //!     mode system           system | dark | light
 //!     rail off              on | off
+//!     feel on               on | off: the keys' vibration
 //!     done 0                1: the sum is an answer = just gave
 //!     sum 12+#3.5;          the tokens (see `writeTokens`)
 //!     e 1765704000000 42 6×7
@@ -38,6 +39,8 @@ pub const Settings = struct {
     look: theme.Look = .quiet,
     mode: Mode = .system,
     rail: bool = false,
+    /// The keys and switches vibrate (as the phone's own touch-feedback setting allows).
+    vibrate: bool = true,
 };
 
 pub const Entry = struct {
@@ -160,6 +163,8 @@ pub fn parse(bytes: []const u8, saved: *Saved, hist: *History) void {
             saved.settings.mode = std.meta.stringToEnum(Mode, rest) orelse saved.settings.mode;
         } else if (std.mem.eql(u8, word, "rail")) {
             saved.settings.rail = std.mem.eql(u8, rest, "on");
+        } else if (std.mem.eql(u8, word, "feel")) {
+            saved.settings.vibrate = !std.mem.eql(u8, rest, "off");
         } else if (std.mem.eql(u8, word, "done")) {
             saved.calc.done = std.mem.eql(u8, rest, "1");
         } else if (std.mem.eql(u8, word, "sum")) {
@@ -184,11 +189,12 @@ fn cut(line: []const u8) struct { []const u8, []const u8 } {
 
 /// Writes the file's text into `out`.
 pub fn write(out: *std.Io.Writer, saved: *const Saved, hist: *const History) std.Io.Writer.Error!void {
-    try out.print("{s}\nlook {t}\nmode {t}\nrail {s}\ndone {d}\nsum ", .{
+    try out.print("{s}\nlook {t}\nmode {t}\nrail {s}\nfeel {s}\ndone {d}\nsum ", .{
         header,
         saved.settings.look,
         saved.settings.mode,
         if (saved.settings.rail) "on" else "off",
+        if (saved.settings.vibrate) "on" else "off",
         @intFromBool(saved.calc.done),
     });
     try writeTokens(out, saved.calc.sum());
@@ -330,7 +336,7 @@ test "the file reads back as it was written" {
     defer hist.deinit();
     try hist.add("6 × 7", 42, 1765704000000);
     try hist.add("1 ÷ 3", 1.0 / 3.0, 1765704000001);
-    var saved: Saved = .{ .settings = .{ .look = .dot, .mode = .light, .rail = true } };
+    var saved: Saved = .{ .settings = .{ .look = .dot, .mode = .light, .rail = true, .vibrate = false } };
     for ([_]engine.Token{ .{ .digit = '1' }, .{ .op = .add }, .{ .num = 0.1 + 0.2 }, .sqrt, .pi, .pct, .close }) |t| {
         saved.calc.tokens[saved.calc.len] = t;
         saved.calc.len += 1;
@@ -365,6 +371,11 @@ test "a broken line is skipped, a newer file isn't read" {
 
     parse("calculator 2\nlook dot\n", &saved, &hist);
     try testing.expectEqual(theme.Look.quiet, saved.settings.look);
+
+    // A file from before the vibration switch vibrates, as the app did then.
+    var old: Saved = .{};
+    parse("calculator 1\nlook dot\n", &old, &hist);
+    try testing.expect(old.settings.vibrate);
 }
 
 test "the oldest sums go past the limit, and clearing can be undone" {
