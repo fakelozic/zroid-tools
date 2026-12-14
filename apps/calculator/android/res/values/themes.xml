@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The window before the first frame, and the splash screen: the screen's own colour, so
+     opening the app shows no flash. values-night has the dark one. -->
+<resources>
+    <style name="Calculator" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">@color/window</item>
+        <item name="android:windowSplashScreenBackground">@color/window</item>
+    </style>
+</resources>

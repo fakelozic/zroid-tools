@@ -27,6 +27,18 @@ licences. Each is listed here with where it lives in this repository.
 - still draws text with zui's font reader and rasteriser (MIT, <https://github.com/fakelozic/zui>),
   which includes the same font-rs port (Apache License 2.0) as the kit's.
 
+## Calculator (`apps/calculator`)
+
+- The calculator is a zui app (MIT, <https://github.com/fakelozic/zui>, at the commit
+  `build.zig.zon` names): zui draws it, rasterises its text with the same font-rs port (Apache
+  License 2.0) as above, and supplies its Inter faces (Inter's `InterVariable.ttf`, SIL Open Font
+  License 1.1, listed in zui's own `THIRD_PARTY.md`).
+- **JetBrains Mono (SIL Open Font License 1.1):** `apps/calculator/src/fonts/JetBrainsMono-Regular.ttf`,
+  JetBrains Mono Regular by The JetBrains Mono Project Authors
+  (<https://github.com/JetBrains/JetBrainsMono>), in a Nerd Fonts build (its name table says
+  "JetBrainsMono NF") without hinting and without any of Nerd Fonts' icon glyphs: it holds only
+  JetBrains Mono's own letters. Licence in `apps/calculator/src/fonts/LICENSE-JetBrainsMono.txt`.
+
 ## The kit (`shared/android/kit`)
 
 - **font-rs rasteriser (Apache License 2.0):** `shared/android/kit/raster.zig`, the same port as

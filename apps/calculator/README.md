@@ -1,30 +1,42 @@
 # Calculator
 
-An everyday calculator for Android, drawn on the GPU from Zig on the [kit](../../shared/android/kit).
+An everyday calculator for Android, a [zui](https://github.com/fakelozic/zui) app drawn from Zig
+behind zui's `ZuiActivity`. It is the phone design of tally, the calculator in
+[ryos](https://github.com/fakelozic/ryos) (`apps/tally/design/prototypes.html`), with the same
+engine.
 
-- Precedence and brackets: the `( )` key opens or closes the right one, and implicit
-  multiplication works (`2(3)`).
+- The history is the display: answered sums sit above the one being typed; scroll up for older
+  ones, and tap one to carry its answer on.
+- Precedence and brackets: the `( )` key opens or closes the right one, open brackets close
+  themselves at the end, and implicit multiplication works (`2π`, `2(3)`, `3√(4)`).
 - Percent works the way people use it: `200 + 10%` is 220, and `50%` is 0.5.
-- The result shows live as you type. Numbers are grouped by thousands and rounded to 15
-  significant digits, so `0.1 + 0.2` is 0.3.
-- Long-press the result to copy it. Hold ⌫ to clear. Tap a past result to use it again.
-- History (24 entries), the expression and the theme are kept between runs.
-- Three themes in the **Themes** sheet, each in light and dark (following the system):
-  - **Material**: your wallpaper's Material You colours, with keys that square off under the finger.
-  - **Brutal**: ink on paper, hard shadows the keys sink into, loud flat colours.
-  - **Anime Pop**: candy colours, bubbly outlined keys, a thought-bubble display, and sparkles on `=`.
-
-Every theme's text meets WCAG AA contrast, pressed keys included, and a test checks it
-(`src/theme.zig`).
+- An optional left column adds π, xʸ, √, x² and ±.
+- Keys act as soon as they go down, with a haptic tick down and up. `=` moves the sum up into the
+  history as the answer rises into its place.
+- Two looks in the sheet, each light, dark or following the system:
+  - **Quiet**: no key faces, only light Inter labels, and a solid papaya `=`. A press lights the
+    label and gathers dots round it.
+  - **Dot**: tiles with continuous corners, JetBrains Mono digits and a red `=`. A press runs
+    light out from the finger inside the tile.
+- Clear in the sheet dissolves the history in dots, with six seconds to undo it.
+- The history, the sum being typed and the look are kept between runs, in one small file replaced
+  whole.
 
 ```sh
-zig build test-calculator                  # the engine and the themes, on the PC
-shared/android/apk.sh calculator install   # build, sign and install over adb
+zig build test-calculator                      # the engine, history file, looks and scenes, on the PC
+zig build calculator-shots -- DIR              # each scene's last frame as DIR/NAME.png, no phone needed
+shared/android/apk.sh calculator install       # build, sign and install over adb
 ```
 
 | File | What it does |
 | --- | --- |
-| `src/calc.zig` | the engine: keys → expression, evaluation, numbers for people (pure, tested) |
-| `src/theme.zig` | the looks: palettes, shapes, contrast checks (pure, tested) |
-| `src/app.zig` | the screen: layout, keys, display, history, themes sheet, saving |
-| `src/main.zig` | the NativeActivity entry point |
+| `calculator.zig` | its part of the repo build: the library, zui's Kotlin host, the tests and shots |
+| `src/main.zig` | the Android entry point: `zui.android.exportActivity` |
+| `src/engine.zig` | keys → sum, working it out, numbers for people (pure, tested) |
+| `src/screen.zig` | the screen: layout, keys, display and history, the sheet, animation |
+| `src/theme.zig` | the two looks' colours, light and dark |
+| `src/label.zig` | key labels and the ⌫ icon, and the soft copy Quiet's press light uses |
+| `src/fonts.zig` | the faces: Inter (zui's copy) and JetBrains Mono |
+| `src/history.zig` | what is kept between runs, and reading it back |
+| `src/scenes.zig` | the screen played headless at the phone's size, for the tests and shots |
+| `src/tests.zig` | the tests that run on the PC |

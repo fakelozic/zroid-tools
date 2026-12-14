@@ -37,11 +37,14 @@ cp "zig-out/lib/lib$APP.so" "$OUT/stage/lib/arm64-v8a/"
     --proguard "$OUT/keep.pro" "$OUT/res.zip"
 # The app's Kotlin, if it has any. R8 turns it into classes.dex and keeps only the code those
 # classes reach, so Kotlin's standard library (1.9 MB) adds about 1 KB.
-if [[ -d $DIR/android/kotlin ]]; then
+# A zui app's build also installs zui's Kotlin host (ZuiActivity) in zig-out/kotlin/<app>.
+KOTLIN_DIRS=()
+for d in "$DIR/android/kotlin" "zig-out/kotlin/$APP"; do [[ -d $d ]] && KOTLIN_DIRS+=("$d"); done
+if (( ${#KOTLIN_DIRS[@]} )); then
     KOTLIN_HOME=${KOTLIN_HOME:-$(mise where kotlin)/kotlinc}
     mkdir -p "$OUT/dex"
     "$KOTLIN_HOME/bin/kotlinc" -jvm-target 17 -no-reflect -Werror -classpath "$ANDROID_JAR" \
-        -d "$OUT/classes.jar" $(find "$DIR/android/kotlin" -name '*.kt')
+        -d "$OUT/classes.jar" $(find "${KOTLIN_DIRS[@]}" -name '*.kt')
     # The JetBrains null annotations are read at compile time only: on the classpath, not in the APK.
     java -cp "$TOOLS/lib/d8.jar" com.android.tools.r8.R8 --release --min-api 31 --lib "$ANDROID_JAR" \
         --classpath "$KOTLIN_HOME/lib/annotations-13.0.jar" \

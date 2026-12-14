@@ -1,13 +1,41 @@
-//! Calculator: a calculator for every day, drawn on the GPU from Zig on the shared kit.
+//! The calculator on Android: zui.android runs `screen.view` behind zui's `ZuiActivity`.
+//! Its history, sum and look are read when it starts and kept whenever it goes to the
+//! background (and at once after =, Clear and a change of look).
 
-const kit = @import("kit");
-const App = @import("app.zig").App;
+const std = @import("std");
+const zui = @import("zui");
+const screen = @import("screen.zig");
+const fonts = @import("fonts.zig");
 
-pub const std_options = kit.std_options;
-pub const panic = kit.panic;
+var app: screen.App = .init(std.heap.c_allocator);
 
-export fn ANativeActivity_onCreate(activity: [*c]kit.c.ANativeActivity, saved: ?*anyopaque, saved_size: usize) void {
-    _ = saved;
-    _ = saved_size;
-    kit.glue.onCreate(App, activity);
+comptime {
+    zui.android.exportActivity(screen.App, &app, .{
+        .view = view,
+        .fonts = fonts.make,
+        .start = start,
+        .pause = pause,
+        .back = back,
+    });
+}
+
+fn env() screen.Env {
+    const h = zui.android.host();
+    return .{ .insets = h.insets, .gestures = h.gestures, .night = h.night, .host = h };
+}
+
+fn view(ui: *zui.Ui, a: *screen.App) void {
+    screen.view(ui, a, env());
+}
+
+fn start(a: *screen.App, h: *zui.android.Host) void {
+    a.load(h.data_dir);
+}
+
+fn pause(a: *screen.App, _: *zui.android.Host) void {
+    a.save();
+}
+
+fn back(a: *screen.App, _: *zui.android.Host) void {
+    screen.back(a);
 }
