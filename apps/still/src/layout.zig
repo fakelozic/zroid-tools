@@ -14,7 +14,7 @@ pub const Rect = struct {
 };
 
 /// The top bar's buttons.
-pub const Button = enum { grid, level, light, raw, timer };
+pub const Button = enum { grid, level, light, mirror, raw, timer };
 
 /// How wide the light button is at its widest: a bolt and "TORCH" between its neighbours.
 pub const light_pill_dp = 60;
@@ -33,6 +33,9 @@ pub const Layout = struct {
     light_x: f32,
     raw_x: f32,
     timer_x: f32,
+    /// The selfie camera's mirror button, between the light and RAW; null on the back camera,
+    /// and on screens too narrow for a sixth button.
+    mirror_x: ?f32 = null,
     buttons_y: f32,
     button_r: f32,
     /// The row of controls beneath the picture and the dial at its lower edge.
@@ -94,7 +97,21 @@ pub const Layout = struct {
         inline for (.{ "grid", "level", "light", "raw", "timer" }) |name| {
             if (near(x, y, @field(l, name ++ "_x"), l.buttons_y, l.button_r)) return @field(Button, name);
         }
+        if (l.mirror_x) |mx| if (near(x, y, mx, l.buttons_y, l.button_r)) return .mirror;
         return null;
+    }
+
+    /// With the selfie camera: a mirror button between the light and RAW, the light moved left
+    /// where the screen needs the room. Screens under 350 dp keep five buttons.
+    pub fn selfie(l: Layout) Layout {
+        const dp = l.dp;
+        var out = l;
+        // Centred between the light's pill at its widest and the RAW box, a touch apart from both.
+        const light_x = @min(l.light_x, l.raw_x - 113 * dp);
+        if (light_x - light_pill_dp * dp / 2 < l.level_x + 13 * dp) return out;
+        out.light_x = light_x;
+        out.mirror_x = (light_x + light_pill_dp * dp / 2 + l.raw_x - 21 * dp) / 2;
+        return out;
     }
 
     /// With the screen as a light: the picture smaller in its place, the rest left for white.
@@ -244,6 +261,37 @@ test "the screen's light leaves a whole picture, and white on most of the screen
         const glass = lit.loupe(.{ 0.5, 0.5 }).box;
         try std.testing.expect(glass.x >= p.x and glass.y + glass.h <= p.y + p.h);
     }
+}
+
+test "the selfie camera's mirror button fits between the light and RAW" {
+    for ([_][3]f32{
+        .{ 720, 1280, 2 }, .{ 1080, 2340, 2.75 }, .{ 1084, 2412, 375.0 / 160.0 },
+        .{ 350, 700, 1 },  .{ 2560, 1600, 2 },    .{ 540, 680, 3 },
+    }) |screen| {
+        const back = Layout.of(screen[0], screen[1], screen[2], null);
+        try std.testing.expect(back.mirror_x == null);
+        for ([_]Layout{ back.selfie(), back.selfie().framed() }) |l| {
+            const dp = l.dp;
+            const mx = l.mirror_x.?;
+            try std.testing.expectEqual(Button.mirror, l.buttonAt(mx, l.buttons_y).?);
+            // Touch areas apart from the light's and RAW's; the icon clear of the pill and the box.
+            try std.testing.expect(mx - l.light_x >= l.button_r * 2 - 0.001);
+            try std.testing.expect(l.raw_x - mx >= l.button_r * 2 - 0.001);
+            try std.testing.expect(mx - 10 * dp >= l.light_x + light_pill_dp * dp / 2 + 8 * dp);
+            try std.testing.expect(mx + 10 * dp <= l.raw_x - 21 * dp - 8 * dp);
+            // The light, where it moved to, still clears the level and answers at its middle.
+            try std.testing.expect(l.light_x - light_pill_dp * dp / 2 >= l.level_x + 13 * dp - 0.001);
+            try std.testing.expectEqual(Button.light, l.buttonAt(l.light_x, l.buttons_y).?);
+            try std.testing.expectEqual(Button.raw, l.buttonAt(l.raw_x, l.buttons_y).?);
+        }
+    }
+    // On this phone the light stays in the middle.
+    const phone = Layout.of(1084, 2412, 375.0 / 160.0, .{ 126, 0 });
+    try std.testing.expectEqual(phone.light_x, phone.selfie().light_x);
+    // Too narrow for six: five as on the back camera.
+    const narrow = Layout.of(320, 568, 1, null);
+    try std.testing.expect(narrow.selfie().mirror_x == null);
+    try std.testing.expectEqual(narrow.light_x, narrow.selfie().light_x);
 }
 
 test "the light button stays below a status bar or cutout" {

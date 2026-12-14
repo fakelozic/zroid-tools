@@ -18,7 +18,8 @@ const gpu_mod = @import("gpu.zig");
 const Gpu = gpu_mod.Gpu;
 const Rect = gpu_mod.Rect;
 const overlay = @import("overlay.zig");
-const Settings = @import("settings.zig").Settings;
+const settings_mod = @import("settings.zig");
+const Settings = settings_mod.Settings;
 const gallery_mod = @import("gallery.zig");
 const Gallery = gallery_mod.Gallery;
 const library = @import("library.zig");
@@ -113,8 +114,9 @@ pub const App = struct {
     light: light.Mode = .off,
     /// A photo waiting for its light, or being exposed in it.
     shot: light.Shot = .{},
-    /// What a change of light says, until when.
+    /// What a change of light or of mirroring says, until when.
     hint_until: u64 = 0,
+    hint_of: enum { light, mirror } = .light,
     /// The metering from before the light came on.
     unlit: ?Meter = null,
     /// A locked exposure let go for a flash photo, and when it's locked again at the latest.
@@ -200,6 +202,7 @@ pub const App = struct {
     /// Where everything goes: the picture is smaller while the screen lights the subject.
     fn place(self: *App) void {
         self.layout = Layout.of(self.gpu.width, self.gpu.height, self.density, self.insets);
+        if (self.camera.front) self.layout = self.layout.selfie();
         if (self.screenLit()) self.layout = self.layout.framed();
         const p = self.layout.preview;
         if (self.ring) |*r| {
@@ -344,6 +347,7 @@ pub const App = struct {
     fn openCamera(self: *App) void {
         if (self.camera.isOpen()) return;
         self.camera.raw_on = self.settings.raw;
+        self.camera.mirror_selfies = self.settings.mirror;
         // Focus starts automatic each time; exposure and white balance stay as they were set.
         self.manual = false;
         self.ring = null;
@@ -613,6 +617,7 @@ pub const App = struct {
         self.settle();
         self.send(.none);
         self.hint_until = log.now() + hint_ns;
+        self.hint_of = .light;
         log.info("light: {t}", .{mode});
         self.feel(jni.Haptics.tick);
     }
@@ -798,6 +803,7 @@ pub const App = struct {
                             self.saveSettings();
                         },
                         .raw => if (self.camera.can_raw) self.toggleRaw(),
+                        .mirror => self.toggleMirror(),
                         .level => {
                             self.settings.level = !self.settings.level;
                             self.saveSettings();
@@ -941,6 +947,19 @@ pub const App = struct {
         self.dirty = true;
     }
 
+    /// Selfies saved flipped left to right, as the screen shows them, or as the camera sees.
+    /// Photos already taken and not yet saved keep what they were taken with.
+    fn toggleMirror(self: *App) void {
+        self.settings.mirror = !self.settings.mirror;
+        self.saveSettings();
+        self.camera.mirror_selfies = self.settings.mirror;
+        self.hint_until = log.now() + hint_ns;
+        self.hint_of = .mirror;
+        log.info("mirror selfies: {}", .{self.settings.mirror});
+        self.feel(jni.Haptics.tick);
+        self.dirty = true;
+    }
+
     /// Front camera to back, or back to front.
     fn flipCamera(self: *App) void {
         if (!self.resumed or !self.allowed) return;
@@ -979,6 +998,8 @@ pub const App = struct {
             self.light = .off;
             self.camera.front = !self.camera.front;
             self.open = null;
+            // The mirror button comes or goes with the selfie camera.
+            if (self.gpu.ready()) self.place();
         }
         if (reopen and self.resumed and self.allowed) self.openCamera();
         if (self.cover) |*f| f.switchedAt(log.now());
@@ -1317,6 +1338,7 @@ pub const App = struct {
         overlay.gridIcon(&self.gpu, l.grid_x, l.buttons_y, l.dp, self.settings.grid, look);
         if (self.camera.isOpen() and self.camera.caps.any()) self.drawLightButton(look);
         if (self.camera.can_raw) self.drawRawButton(look);
+        if (l.mirror_x) |x| overlay.mirrorIcon(&self.gpu, x, l.buttons_y, l.dp, self.settings.mirror, look);
         self.drawTimerButton(look);
         if (self.ring) |r| focus.ring(&self.gpu, &self.font, r.x, r.y, l.dp, @floatCast(log.ms(r.at, now)), self.camera.status.afState(), r.locked);
         if (self.open) |control| {
@@ -1367,10 +1389,13 @@ pub const App = struct {
         self.font.draw(&self.gpu, text, x - content / 2 + 12 * dp, y + 3.6 * dp, size, ink);
     }
 
-    /// What the light button just chose, in words, at the top of the picture.
+    /// What the light or mirror button just chose, in words, at the top of the picture.
     fn drawHint(self: *App) void {
         const l = self.layout;
-        const text = light.hint(self.light, self.camera.caps, self.metering());
+        const text = switch (self.hint_of) {
+            .light => light.hint(self.light, self.camera.caps, self.metering()),
+            .mirror => settings_mod.mirrorHint(self.settings.mirror),
+        };
         const size = 12 * l.dp;
         const w = self.font.width(text, size) + 24 * l.dp;
         const box: Rect = .{ .x = (l.width - w) / 2, .y = l.preview.y + 12 * l.dp, .w = w, .h = 30 * l.dp };

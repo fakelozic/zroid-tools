@@ -12,6 +12,7 @@ const std = @import("std");
 const ztext = @import("zui").text;
 const light = @import("light.zig");
 const layout = @import("layout.zig");
+const settings = @import("settings.zig");
 
 /// The font: Inter 4.001 SemiBold, subset with `pyftsubset --unicodes=U+0020-007E,U+221E,U+2248,
 /// U+00B1,U+00B7,U+2212,U+00B0,U+2026 --layout-features=kern --no-hinting --desubroutinize`.
@@ -252,4 +253,15 @@ test "the light button's labels fit its pill, its hints fit the narrowest screen
             while (it.nextCodepoint()) |cp| try std.testing.expect(index(cp) != null);
         }
     };
+}
+
+test "the mirror button's hints fit the narrowest screen, in the font" {
+    var fonts: ztext.Fonts = .{};
+    _ = try fonts.add(inter_semibold);
+    for ([_]bool{ false, true }) |on| {
+        const text = settings.mirrorHint(on);
+        try std.testing.expect(ztext.measure(&fonts, style(12), text) + 24 <= 350 - 16);
+        var it = (try std.unicode.Utf8View.init(text)).iterator();
+        while (it.nextCodepoint()) |cp| try std.testing.expect(index(cp) != null);
+    }
 }

@@ -622,6 +622,54 @@ test "a flip blurs the picture first, changes camera under the blur, then sharpe
     try run(900);
 }
 
+test "the selfie camera has a mirror button; its photos are saved flipped while it is on" {
+    try start();
+    defer stop();
+    // The back camera has none.
+    try testing.expect(app.layout.mirror_x == null and !app.settings.mirror);
+    try tap(app.layout.switch_x, app.layout.shutter_y);
+    try run(1200);
+    try testing.expect(app.camera.front and app.cover == null);
+    const x = app.layout.mirror_x.?;
+    try tap(x, app.layout.buttons_y);
+    try testing.expect(app.settings.mirror and app.camera.mirror_selfies);
+    try testing.expect(app.hint_of == .mirror and app.hint_until > 0);
+    // The press carries the choice to the saver.
+    down(app.layout.shutter_x, app.layout.shutter_y);
+    try run(5);
+    const shot = app.camera.presses.popNewest().?;
+    try testing.expect(shot.mirror);
+    try testing.expect(app.camera.presses.push(shot));
+    phone.send(.{ .action = c.AMOTION_EVENT_ACTION_UP, .x = app.layout.shutter_x, .y = app.layout.shutter_y });
+    try run(1000);
+    // Off again: photos as the camera sees them.
+    try tap(x, app.layout.buttons_y);
+    try testing.expect(!app.settings.mirror and !app.camera.mirror_selfies);
+    down(app.layout.shutter_x, app.layout.shutter_y);
+    try run(5);
+    const plain = app.camera.presses.popNewest().?;
+    try testing.expect(!plain.mirror);
+    try testing.expect(app.camera.presses.push(plain));
+    phone.send(.{ .action = c.AMOTION_EVENT_ACTION_UP, .x = app.layout.shutter_x, .y = app.layout.shutter_y });
+    try run(1000);
+    // On, then back to the back camera: its photos are never flipped, and the button goes.
+    try tap(x, app.layout.buttons_y);
+    try tap(app.layout.switch_x, app.layout.shutter_y);
+    try run(1200);
+    try testing.expect(!app.camera.front and app.layout.mirror_x == null and app.settings.mirror);
+    down(app.layout.shutter_x, app.layout.shutter_y);
+    try run(5);
+    const back = app.camera.presses.popNewest().?;
+    try testing.expect(!back.mirror);
+    try testing.expect(app.camera.presses.push(back));
+    phone.send(.{ .action = c.AMOTION_EVENT_ACTION_UP, .x = app.layout.shutter_x, .y = app.layout.shutter_y });
+    try run(1000);
+    // Where the button was on the selfie camera, nothing answers now.
+    const raw = app.settings.raw;
+    try tap(x, app.layout.buttons_y);
+    try testing.expect(app.settings.mirror and app.settings.raw == raw);
+}
+
 test "an idle light costs the looper nothing" {
     try start();
     defer stop();

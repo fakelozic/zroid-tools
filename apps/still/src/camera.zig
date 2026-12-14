@@ -13,6 +13,7 @@ const log = @import("log.zig");
 const store = @import("store.zig");
 const sync = @import("zui").os.sync;
 const dng = @import("dng.zig");
+const exif = @import("exif.zig");
 const linux = std.os.linux;
 
 /// The live picture: 4:3 like the sensor, a little sharper than the screen (for the loupe).
@@ -165,6 +166,8 @@ const Press = struct {
     wall_ms: i64,
     /// Degrees the photo turns to stand upright.
     upright: i32 = 0,
+    /// Saved flipped left to right, as a selfie shows on screen.
+    mirror: bool = false,
     /// Active [R, B] gains at shot time, for DNG AsShotNeutral under TRANSFORM_MATRIX.
     wb_gains: [2]f32 = .{ 0, 0 },
 };
@@ -219,6 +222,8 @@ pub const Camera = struct {
     /// The selfie camera (else the main back one). Its picture shows mirrored, like a mirror;
     /// photos aren't.
     front: bool = false,
+    /// The front camera's photos saved as the screen shows them, flipped left to right.
+    mirror_selfies: bool = false,
     /// It can focus (the front camera's focus is fixed).
     has_af: bool = true,
     has_ois: bool = true,
@@ -739,7 +744,7 @@ pub const Camera = struct {
             take.wb orelse (if (self.controls.wb_gains[0] > 0 and self.controls.wb_gains[1] > 0) self.controls.wb_gains else self.gainsForKelvin(4200))
         else
             [2]f32{ 0, 0 };
-        const press: Press = .{ .at = log.now(), .boot_ns = bootNs(), .wall_ms = store.wallMs(), .upright = upright, .wb_gains = active_wb };
+        const press: Press = .{ .at = log.now(), .boot_ns = bootNs(), .wall_ms = store.wallMs(), .upright = upright, .mirror = self.front and self.mirror_selfies, .wb_gains = active_wb };
         if (!self.presses.push(press)) return null;
         if (self.raw_target != null and !self.raw_presses.push(press)) {
             _ = self.presses.popNewest();
@@ -1225,6 +1230,7 @@ fn onJpeg(context: ?*anyopaque, reader: ?*c.AImageReader) callconv(.c) void {
     const jpeg = std.heap.c_allocator.alloc(u8, @intCast(len)) catch return;
     @memcpy(jpeg, data[0..@intCast(len)]);
     log.info("camera: photo ready {d:.0} ms after the press ({d} KB)", .{ log.ms(press.at, log.now()), jpeg.len / 1024 });
+    if (press.mirror and !exif.mirror(jpeg)) log.warn("camera: no orientation in the photo's EXIF; saved unmirrored", .{});
     if (!store.save(.{ .jpeg = jpeg, .pressed = press.at, .wall_ms = press.wall_ms })) {
         log.err("camera: the saver can't take the photo", .{});
         std.heap.c_allocator.free(jpeg);
@@ -1294,6 +1300,7 @@ fn rawDone(self: *Camera, part: *RawPart) void {
         .profile = self.profile,
         .wall_ms = p.press.wall_ms,
         .upright = p.press.upright,
+        .mirror = p.press.mirror,
         .pressed = p.press.at,
     });
     if (!ok) {

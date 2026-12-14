@@ -46,10 +46,16 @@ own until zui has an Android layer.
     noise profile in the file.
   - Raw editors develop it: Lightroom, darktable, RawTherapee, Snapseed.
 - **Front and back camera**, using the button right of the shutter. The front camera's live
-  picture is mirrored; saved photos aren't. A flip hides the camera's own wait (about 0.4 s on
+  picture is mirrored. A flip hides the camera's own wait (about 0.4 s on
   the Phone (2a)): the picture blurs at once, the camera changes under the blur, and the new
   camera's first frame takes over and sharpens. About 0.85 s from tap to a sharp picture.
   Turning RAW on or off does the same, since it reopens the camera.
+- **Mirrored selfies.** With the front camera on, a mirror button sits between the light and RAW.
+  - On: selfies are saved as the screen shows them, flipped left to right. Off (the default):
+    they're saved as others see you.
+  - The flip is a change to the photo's EXIF orientation tag, so it costs no time and no
+    quality. Gallery apps show it flipped. A DNG taken with it gets the same flip.
+  - The choice is remembered. Screens under 350 dp wide have no room for the button.
 - **Its own gallery**, from the button left of the shutter. It shows only photos still took,
   newest first.
   - Swipe between photos, pinch to zoom, or double-tap to zoom to 100% and check focus.
@@ -145,6 +151,7 @@ To read the app's log: `adb logcat -s still`
 | `src/fonts/` | Inter SemiBold, subset to the letters still writes (18 KB), and its licence |
 | `src/store.zig` | saving JPEG and DNG through MediaStore |
 | `src/dng.zig` | the DNG writer |
+| `src/exif.zig` | flips a JPEG through its EXIF orientation tag, for mirrored selfies |
 | `src/library.zig` | listing, decoding, sharing and trashing the app's photos |
 | `src/gallery.zig` | the gallery's grid and viewer |
 | `src/settings.zig` | the few things remembered between runs |

@@ -12,6 +12,8 @@ pub const Settings = struct {
     level: bool = false,
     /// A raw DNG beside each JPEG.
     raw: bool = false,
+    /// Selfies saved flipped left to right, as the screen shows them.
+    mirror: bool = false,
 
     /// From `dir`/settings; defaults for anything missing.
     pub fn load(dir: [*:0]const u8) Settings {
@@ -62,6 +64,11 @@ pub const Settings = struct {
         _ = linux.rename(tmp, path);
     }
 };
+
+/// What the selfie camera's mirror button just chose, in words.
+pub fn mirrorHint(on: bool) []const u8 {
+    return if (on) "Mirrored · saved as you see it" else "Not mirrored · saved as others see you";
+}
 
 fn pathIn(buf: []u8, dir: [*:0]const u8) ?[:0]const u8 {
     return std.mem.printSentinel(buf, "{s}/settings", .{std.mem.span(dir)}, 0) catch null;

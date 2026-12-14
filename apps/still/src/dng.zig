@@ -4,6 +4,7 @@
 //! this writes the file itself.
 
 const std = @import("std");
+const exif_mod = @import("exif.zig");
 
 /// What a camera always is: from its characteristics, read once when it opens.
 pub const Profile = struct {
@@ -46,6 +47,8 @@ pub const Image = struct {
     h: u32,
     /// Degrees clockwise the picture must turn to stand upright.
     upright: i32,
+    /// Then flipped left to right, as a selfie shows on screen.
+    mirror: bool = false,
     /// "YYYY:MM:DD HH:MM:SS".
     date: []const u8,
     make: []const u8,
@@ -122,14 +125,16 @@ fn ratio(v: f64, den: u32) [2]u32 {
     return .{ @intFromFloat(@max(0, @round(v * @as(f64, @floatFromInt(den))))), den };
 }
 
-/// TIFF's orientation for a picture that must turn `degrees` clockwise to stand upright.
-fn orientation(degrees: i32) u16 {
-    return switch (@mod(degrees, 360)) {
+/// TIFF's orientation for a picture that must turn `degrees` clockwise to stand upright, and
+/// then be flipped left to right if `mirror`.
+fn orientation(degrees: i32, mirror: bool) u16 {
+    const turned: u16 = switch (@mod(degrees, 360)) {
         90 => 6,
         180 => 3,
         270 => 8,
         else => 1,
     };
+    return if (mirror) exif_mod.mirrored(turned) else turned;
 }
 
 /// The whole file: the header and tags (returned, from `gpa`) and then `image.pixels` after
@@ -149,7 +154,7 @@ pub fn header(gpa: std.mem.Allocator, image: Image, profile: Profile, shot: Shot
     try b.ascii(271, image.make);
     try b.ascii(272, image.model);
     try b.long(273, &.{0}); // StripOffsets: set below
-    try b.short(274, &.{orientation(image.upright)});
+    try b.short(274, &.{orientation(image.upright, image.mirror)});
     try b.short(277, &.{1}); // SamplesPerPixel
     try b.long(278, &.{image.h}); // RowsPerStrip
     try b.long(279, &.{image.w * image.h * 2}); // StripByteCounts
@@ -410,4 +415,12 @@ test "ActiveArea and DefaultCropSize follow the profile, and a bad area falls ba
         try std.testing.expectEqual(case.want[3] - case.want[1], std.mem.readInt(u32, crop[0..4], .little));
         try std.testing.expectEqual(case.want[2] - case.want[0], std.mem.readInt(u32, crop[4..8], .little));
     }
+}
+
+test "a mirrored selfie's DNG turns, then flips, like its JPEG" {
+    try std.testing.expectEqual(@as(u16, 6), orientation(90, false));
+    try std.testing.expectEqual(@as(u16, 5), orientation(90, true));
+    try std.testing.expectEqual(@as(u16, 7), orientation(270, true));
+    try std.testing.expectEqual(@as(u16, 4), orientation(180, true));
+    try std.testing.expectEqual(@as(u16, 2), orientation(0, true));
 }

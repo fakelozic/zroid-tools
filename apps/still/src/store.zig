@@ -30,6 +30,7 @@ pub const Raw = struct {
     profile: dng.Profile,
     wall_ms: i64,
     upright: i32,
+    mirror: bool = false,
     pressed: u64,
 };
 
@@ -212,6 +213,7 @@ fn writeRaw(env: jni.Env, raw: Raw) !void {
         .w = raw.w,
         .h = raw.h,
         .upright = raw.upright,
+        .mirror = raw.mirror,
         .date = date,
         .make = make,
         .model = model,

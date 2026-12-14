@@ -102,6 +102,46 @@ pub fn levelIcon(g: *Gpu, cx: f32, cy: f32, dp: f32, on: bool, look: Look) void 
     g.line(cx + 10 * dp, cy, 5 * dp, width, 0, faded(color, 0.75));
 }
 
+/// The mirror button's picture: a triangle and its mirror image either side of a dashed line,
+/// the left one solid. Filled in the accent while selfies are saved mirrored.
+pub fn mirrorIcon(g: *Gpu, cx: f32, cy: f32, dp: f32, on: bool, look: Look) void {
+    // Opaque, so the strips that fill the solid one don't show where they overlap; over the
+    // bar's paper it is the same colour as the other icons' faded ink.
+    const ink = look.ink;
+    const paper = look.paper;
+    const color: Color = if (on) look.accent else .{
+        paper[0] + (ink[0] - paper[0]) * 0.85,
+        paper[1] + (ink[1] - paper[1]) * 0.85,
+        paper[2] + (ink[2] - paper[2]) * 0.85,
+        1,
+    };
+    const w = 1.6 * dp;
+    // The dashed line down the middle.
+    for ([_]f32{ -7.5, 0, 7.5 }) |y| g.line(cx, cy + y * dp, 4 * dp, w, std.math.pi / 2.0, color);
+    // Each triangle: its upright side at the outside, its slope down to the middle.
+    const top = cy - 8 * dp;
+    const bottom = cy + 8 * dp;
+    const outer = 9.5 * dp;
+    const inner = 3 * dp;
+    for ([_]f32{ -1, 1 }) |side| {
+        const xo = cx + side * outer;
+        const xi = cx + side * inner;
+        g.line(xo, cy, bottom - top + w, w, std.math.pi / 2.0, color);
+        g.line((xo + xi) / 2, bottom, @abs(xo - xi) + w, w, 0, color);
+        const dx = xi - xo;
+        const dy = bottom - top;
+        g.line((xo + xi) / 2, cy, @sqrt(dx * dx + dy * dy), w, std.math.atan2(dy, dx), color);
+    }
+    // The left one filled: thin upright strips, shorter towards the middle.
+    const strips = 6;
+    for (0..strips) |i| {
+        const t = (@as(f32, @floatFromInt(i)) + 0.5) / strips;
+        const x = cx - outer + (outer - inner) * t;
+        const h = (bottom - top) * (1 - t);
+        g.shape(.{ .x = x - (outer - inner) / strips / 2 - 0.3 * dp, .y = bottom - h, .w = (outer - inner) / strips + 0.6 * dp, .h = h }, 0, 0, color);
+    }
+}
+
 /// The front/back camera button's icon: two arrows chasing each other round a circle.
 pub fn switchIcon(g: *Gpu, cx: f32, cy: f32, dp: f32, color: Color) void {
     const r = 11 * dp;
