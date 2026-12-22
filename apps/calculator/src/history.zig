@@ -10,6 +10,7 @@
 //!     mode system           system | dark | light
 //!     rail off              on | off
 //!     feel on               on | off: the keys' vibration
+//!     angle deg             deg | rad
 //!     done 0                1: the sum is an answer = just gave
 //!     sum 12+#3.5;          the tokens (see `writeTokens`)
 //!     e 1765704000000 42 6×7
@@ -69,12 +70,14 @@ pub const History = struct {
     }
 
     /// Adds an answered sum, dropping the oldest past `max_entries`. Its spaces are left out:
-    /// sums are shown without them, and files from before 14 Dec 2026 have "6 × 7".
+    /// sums are shown without them, and files from before 14 Dec 2026 have "6 × 7". Only "mod" has
+    /// spaces round it, and it is newer than those files.
     pub fn add(h: *History, sum: []const u8, value: f64, ms: i64) error{OutOfMemory}!void {
         var tight: [max_sum]u8 = undefined;
         var n: usize = 0;
+        const spaced = std.mem.indexOf(u8, sum, "mod") != null;
         for (sum) |b| {
-            if (b == ' ') continue;
+            if (b == ' ' and !spaced) continue;
             if (n == tight.len) break;
             tight[n] = b;
             n += 1;
@@ -165,6 +168,8 @@ pub fn parse(bytes: []const u8, saved: *Saved, hist: *History) void {
             saved.settings.rail = std.mem.eql(u8, rest, "on");
         } else if (std.mem.eql(u8, word, "feel")) {
             saved.settings.vibrate = !std.mem.eql(u8, rest, "off");
+        } else if (std.mem.eql(u8, word, "angle")) {
+            saved.calc.angle = std.meta.stringToEnum(engine.Angle, rest) orelse saved.calc.angle;
         } else if (std.mem.eql(u8, word, "done")) {
             saved.calc.done = std.mem.eql(u8, rest, "1");
         } else if (std.mem.eql(u8, word, "sum")) {
@@ -189,12 +194,13 @@ fn cut(line: []const u8) struct { []const u8, []const u8 } {
 
 /// Writes the file's text into `out`.
 pub fn write(out: *std.Io.Writer, saved: *const Saved, hist: *const History) std.Io.Writer.Error!void {
-    try out.print("{s}\nlook {t}\nmode {t}\nrail {s}\nfeel {s}\ndone {d}\nsum ", .{
+    try out.print("{s}\nlook {t}\nmode {t}\nrail {s}\nfeel {s}\nangle {t}\ndone {d}\nsum ", .{
         header,
         saved.settings.look,
         saved.settings.mode,
         if (saved.settings.rail) "on" else "off",
         if (saved.settings.vibrate) "on" else "off",
+        saved.calc.angle,
         @intFromBool(saved.calc.done),
     });
     try writeTokens(out, saved.calc.sum());
@@ -219,8 +225,9 @@ pub fn save(gpa: std.mem.Allocator, dir: []const u8, saved: *const Saved, hist: 
         note("calculator: history not saved: {s}", .{zui.os.sys.describe(err)});
 }
 
-/// Tokens as text: digits and '.' as they are, + - * / ^ % ( ) for the operators and brackets,
-/// `s` for √(, `p` for π, and a whole number as `#value;`.
+/// Tokens as text: digits and '.' as they are, + - * / ^ % ! ( ) for the operators and brackets,
+/// `m` for mod, `s` √(, `S` sin(, `C` cos(, `T` tan(, `L` ln(, `G` log(, `p` π, `E` e, and a
+/// whole number as `#value;`.
 pub fn writeTokens(out: *std.Io.Writer, tokens: []const engine.Token) std.Io.Writer.Error!void {
     for (tokens) |t| switch (t) {
         .digit => |d| try out.writeByte(d),
@@ -230,12 +237,22 @@ pub fn writeTokens(out: *std.Io.Writer, tokens: []const engine.Token) std.Io.Wri
             .mul => '*',
             .div => '/',
             .pow => '^',
+            .mod => 'm',
         }),
         .pct => try out.writeByte('%'),
+        .fact => try out.writeByte('!'),
         .open => try out.writeByte('('),
         .close => try out.writeByte(')'),
-        .sqrt => try out.writeByte('s'),
+        .func => |f| try out.writeByte(switch (f) {
+            .sqrt => 's',
+            .sin => 'S',
+            .cos => 'C',
+            .tan => 'T',
+            .ln => 'L',
+            .log => 'G',
+        }),
         .pi => try out.writeByte('p'),
+        .e => try out.writeByte('E'),
         .num => |v| try out.print("#{d};", .{v}),
     };
 }
@@ -255,11 +272,19 @@ pub fn readTokens(s: []const u8, out: *[engine.max_tokens]engine.Token) ?usize {
             '*' => .{ .op = .mul },
             '/' => .{ .op = .div },
             '^' => .{ .op = .pow },
+            'm' => .{ .op = .mod },
             '%' => .pct,
+            '!' => .fact,
             '(' => .open,
             ')' => .close,
-            's' => .sqrt,
+            's' => .{ .func = .sqrt },
+            'S' => .{ .func = .sin },
+            'C' => .{ .func = .cos },
+            'T' => .{ .func = .tan },
+            'L' => .{ .func = .ln },
+            'G' => .{ .func = .log },
             'p' => .pi,
+            'E' => .e,
             '#' => blk: {
                 const end = std.mem.indexOfScalarPos(u8, s, i, ';') orelse return null;
                 const v = std.fmt.parseFloat(f64, s[i..end]) catch return null;
@@ -336,8 +361,9 @@ test "the file reads back as it was written" {
     defer hist.deinit();
     try hist.add("6 × 7", 42, 1765704000000);
     try hist.add("1 ÷ 3", 1.0 / 3.0, 1765704000001);
-    var saved: Saved = .{ .settings = .{ .look = .dot, .mode = .light, .rail = true, .vibrate = false } };
-    for ([_]engine.Token{ .{ .digit = '1' }, .{ .op = .add }, .{ .num = 0.1 + 0.2 }, .sqrt, .pi, .pct, .close }) |t| {
+    try hist.add("7 mod 4", 3, 1765704000002);
+    var saved: Saved = .{ .calc = .{ .angle = .rad }, .settings = .{ .look = .dot, .mode = .light, .rail = true, .vibrate = false } };
+    for ([_]engine.Token{ .{ .digit = '1' }, .{ .op = .add }, .{ .num = 0.1 + 0.2 }, .{ .func = .sqrt }, .{ .func = .sin }, .{ .func = .log }, .pi, .e, .fact, .{ .op = .mod }, .pct, .close }) |t| {
         saved.calc.tokens[saved.calc.len] = t;
         saved.calc.len += 1;
     }
@@ -352,7 +378,9 @@ test "the file reads back as it was written" {
     parse(w.written(), &back, &back_hist);
     try testing.expectEqual(saved.settings, back.settings);
     try testing.expectEqualSlices(engine.Token, saved.calc.sum(), back.calc.sum());
-    try testing.expectEqual(@as(usize, 2), back_hist.items().len);
+    try testing.expectEqual(engine.Angle.rad, back.calc.angle);
+    try testing.expectEqual(@as(usize, 3), back_hist.items().len);
+    try testing.expectEqualStrings("7 mod 4", back_hist.items()[2].sum);
     // Kept without its spaces.
     try testing.expectEqualStrings("1÷3", back_hist.items()[1].sum);
     // Exactly the same number, not one close to it.
@@ -376,6 +404,10 @@ test "a broken line is skipped, a newer file isn't read" {
     var old: Saved = .{};
     parse("calculator 1\nlook dot\n", &old, &hist);
     try testing.expect(old.settings.vibrate);
+    // And one from before the science keys is in degrees; its √( still reads.
+    parse("calculator 1\nsum s9)\n", &old, &hist);
+    try testing.expectEqual(engine.Angle.deg, old.calc.angle);
+    try testing.expectEqualSlices(engine.Token, &.{ .{ .func = .sqrt }, .{ .digit = '9' }, .close }, old.calc.sum());
 }
 
 test "the oldest sums go past the limit, and clearing can be undone" {

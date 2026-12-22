@@ -4,6 +4,13 @@
 //! sheet for the look. Every size here is the prototype's, in logical pixels; `u` is a key cell's
 //! shorter side.
 //!
+//! "Science" at the top left turns the phone on its side: the display goes to the left, and the
+//! keypad has tally's fifteen science keys beside the everyday ones, in five full rows, so a key
+//! is about as big as upright. "Basic", or back, turns it upright again. What is drawn follows the
+//! window's shape, not the button: the window turns a moment after it is asked to.
+//!
+//! Holding the answer copies it, and holding a sum in the history copies its answer.
+//!
 //! Keys act when they go down (the prototype's `pointerdown`), with a haptic tick down and up
 //! (the sheet's Vibration switch turns every haptic off). Holding AC for two seconds clears the
 //! history, as the sheet's Clear does.
@@ -125,7 +132,7 @@ const Tween = struct {
 
 // ── the keys ────────────────────────────────────────────────────────────────────────────────
 
-const Kind = enum { num, func, op, eq, rail };
+const Kind = enum { num, func, op, eq, rail, sci };
 
 const KeyDef = struct {
     words: []const u8,
@@ -134,10 +141,10 @@ const KeyDef = struct {
     back: bool = false,
 };
 
-/// The 20 keys, row by row, then the left column from top to bottom. The keys that come up most
-/// in everyday sums sit lowest, where a thumb reaches: ± by 0, then x² and √, then xʸ, and π in
-/// the hardest corner.
-const keys = [_]KeyDef{
+/// The 20 keys, row by row, then the left column from top to bottom, then the science keys row by
+/// row, as tally has them. The left column's keys that come up most in everyday sums sit lowest,
+/// where a thumb reaches: ± by 0, then x² and √, then xʸ, and π in the hardest corner.
+pub const keys = [_]KeyDef{
     .{ .words = "AC", .kind = .func, .key = .clear },
     .{ .words = "( )", .kind = .func, .key = .bracket },
     .{ .words = "%", .kind = .func, .key = .pct },
@@ -160,12 +167,29 @@ const keys = [_]KeyDef{
     .{ .words = "=", .kind = .eq, .key = .equals },
     .{ .words = "π", .kind = .rail, .key = .pi },
     .{ .words = "xʸ", .kind = .rail, .key = .{ .op = .pow } },
-    .{ .words = "√", .kind = .rail, .key = .sqrt },
+    .{ .words = "√", .kind = .rail, .key = .{ .func = .sqrt } },
     .{ .words = "x²", .kind = .rail, .key = .square },
     .{ .words = "±", .kind = .rail, .key = .negate },
+    .{ .words = "sin", .kind = .sci, .key = .{ .func = .sin } },
+    .{ .words = "cos", .kind = .sci, .key = .{ .func = .cos } },
+    .{ .words = "tan", .kind = .sci, .key = .{ .func = .tan } },
+    .{ .words = "ln", .kind = .sci, .key = .{ .func = .ln } },
+    .{ .words = "log", .kind = .sci, .key = .{ .func = .log } },
+    .{ .words = "√", .kind = .sci, .key = .{ .func = .sqrt } },
+    .{ .words = "x²", .kind = .sci, .key = .square },
+    .{ .words = "xʸ", .kind = .sci, .key = .{ .op = .pow } },
+    .{ .words = "n!", .kind = .sci, .key = .fact },
+    .{ .words = "π", .kind = .sci, .key = .pi },
+    .{ .words = "e", .kind = .sci, .key = .e },
+    .{ .words = "mod", .kind = .sci, .key = .{ .op = .mod } },
+    .{ .words = "±", .kind = .sci, .key = .negate },
+    .{ .words = "eˣ", .kind = .sci, .key = .exp },
+    .{ .words = "1/x", .kind = .sci, .key = .inv },
 };
 const key_count = keys.len;
 const main_count = 20;
+/// Where the science keys begin: the left column's come before them.
+pub const sci_first = 25;
 
 /// The keypad's share of the screen (the prototype's grab handle settled on it).
 const keypad_share = 0.49;
@@ -173,6 +197,10 @@ const keypad_share = 0.49;
 const press_ms = 300;
 /// How long AC is held to clear the history.
 const hold_clear_ms = 2000;
+/// How long a number is held to copy it: Android's own long press.
+const hold_copy_ms = 400;
+/// How long "Copied" stays before it fades, as in tally.
+const copied_ms = 1500;
 /// AC's place in `keys`.
 const ac_key = 0;
 
@@ -189,13 +217,33 @@ pub const Env = struct {
     host: ?*zui.android.Host = null,
     /// The sheet's Vibration switch (`view` sets it from the settings).
     vibrate: bool = true,
-    /// Tests count the haptics here.
+    /// Tests count the haptics here, and find the last copied number.
     felt: ?*u32 = null,
+    clip: ?*Clip = null,
 
     fn feel(e: Env, h: zui.android.Haptic) void {
         if (!e.vibrate) return;
         if (e.felt) |n| n.* += 1;
         if (e.host) |x| x.feel(h);
+    }
+
+    fn copy(e: Env, words: []const u8) bool {
+        if (e.clip) |c| {
+            c.* = .{ .len = words.len };
+            @memcpy(c.buf[0..words.len], words);
+            return true;
+        }
+        return if (e.host) |x| x.copy(words) else false;
+    }
+};
+
+/// A clipboard for the tests.
+pub const Clip = struct {
+    buf: [engine.max_text]u8 = undefined,
+    len: usize = 0,
+
+    pub fn words(c: *const Clip) []const u8 {
+        return c.buf[0..c.len];
     }
 };
 
@@ -215,6 +263,12 @@ const Tape = struct {
     rows_dy: f32,
 };
 
+/// A number held down, to be copied.
+const Hold = struct { at: u64, what: union(enum) { shown, answer: f64 } };
+
+/// What "Copied" is about: the number on screen, or an answer from the history, which it names.
+const Copied = struct { at: u64, answer: ?f64 };
+
 const Wipe = struct {
     /// When it starts.
     at: u64,
@@ -229,6 +283,8 @@ pub const App = struct {
     /// What Clear took, while it can be undone.
     undo: history.History,
     data_dir: []const u8 = "",
+    /// The phone is to be on its side, with the science keys. Not kept: it starts upright.
+    science: bool = false,
 
     look_t: Tween = .init(0, 250, ease),
     dark_t: Tween = .init(1, 250, ease),
@@ -267,6 +323,12 @@ pub const App = struct {
     /// The drag it took to start scrolling, taken off so the history doesn't jump by it.
     scroll_slop: f32 = 0,
 
+    hold: ?Hold = null,
+    /// The hold did its work: the finger coming up does nothing more.
+    held_done: bool = false,
+    copied: ?Copied = null,
+    copied_t: Tween = .init(0, 220, ease_out),
+
     tape: ?Tape = null,
     toast_at: ?u64 = null,
     toast_n: usize = 0,
@@ -283,11 +345,15 @@ pub const App = struct {
         app.masks.deinit(app.gpa);
     }
 
-    /// Reads what was kept.
+    /// Starts afresh from what was kept. Android can start the screen again in a process that is
+    /// still running, with this app as it was left: read on top of that, every sum would be there
+    /// twice.
     pub fn load(app: *App, dir: []const u8) void {
+        const gpa = app.gpa;
+        app.deinit();
+        app.* = .init(gpa);
         app.data_dir = dir;
-        history.load(app.gpa, dir, &app.saved, &app.hist);
-        app.settled = false;
+        history.load(gpa, dir, &app.saved, &app.hist);
     }
 
     /// Keeps everything now.
@@ -310,6 +376,8 @@ pub const Geo = struct {
     /// The whole window, and the part the system bars leave.
     win: Rect,
     safe: Rect,
+    /// On its side: the display at the left, the science and everyday keys at the right.
+    wide: bool,
     look_btn: Rect,
     /// The display's inside: the history, the sum and the answer line.
     disp: Rect,
@@ -330,6 +398,7 @@ pub const Geo = struct {
             .w = @max(win.w - insets.left - insets.right, 0),
             .h = @max(win.h - insets.top - insets.bottom, 0),
         };
+        if (win.w > win.h) return onSide(win, safe, look);
         const kh = @round(safe.h * keypad_share);
         const keys_top = safe.bottom() - kh;
         const pad: [4]f32 = switch (look) {
@@ -353,6 +422,7 @@ pub const Geo = struct {
         return .{
             .win = win,
             .safe = safe,
+            .wide = false,
             .look_btn = .{ .x = safe.right() - 14 - 40, .y = safe.y + 4, .w = 40, .h = 40 },
             .disp = .{ .x = safe.x + 26, .y = top, .w = @max(safe.w - 52, 0), .h = @max(keys_top - 12 - top, 0) },
             .grid = grid,
@@ -365,8 +435,48 @@ pub const Geo = struct {
         };
     }
 
-    /// Key `i`'s cell: where a finger counts.
+    fn onSide(win: Rect, safe: Rect, look: theme.Look) Geo {
+        // The keys need seven columns; a third for the display leaves them as big as upright.
+        const left_w = @round(safe.w * 0.34);
+        const pad: f32 = if (look == .quiet) 6 else 9;
+        const gap: [2]f32 = if (look == .quiet) .{ 6, 2 } else .{ 0, 0 };
+        const grid: Rect = .{
+            .x = safe.x + left_w,
+            .y = safe.y + pad,
+            .w = @max(safe.w - left_w - 11, 0),
+            .h = @max(safe.h - 2 * pad, 0),
+        };
+        const main_w = @max(grid.w - 6 * gap[0], 0) / 7;
+        const row_h = @max(grid.h - 4 * gap[1], 0) / 5;
+        const top = safe.y + 48;
+        const disp: Rect = .{ .x = safe.x + 20, .y = top, .w = @max(left_w - 20 - 20, 0), .h = @max(safe.bottom() - 14 - top, 0) };
+        return .{
+            .win = win,
+            .safe = safe,
+            .wide = true,
+            .look_btn = .{ .x = disp.right() - 40 + 7, .y = safe.y + 8, .w = 40, .h = 40 },
+            .disp = disp,
+            .grid = grid,
+            .row_h = row_h,
+            .row_gap = gap[1],
+            .col_gap = gap[0],
+            .rail_w = 0,
+            .main_w = main_w,
+            .u = @max(28, @floor(@min(main_w, row_h))),
+        };
+    }
+
+    /// Key `i`'s cell: where a finger counts. Empty for a key this layout doesn't have.
     pub fn cell(g: Geo, i: usize) Rect {
+        if (g.wide) {
+            if (i >= main_count and i < sci_first) return .{};
+            const n = if (i < main_count) i else i - sci_first;
+            const across: usize = if (i < main_count) 4 else 3;
+            const col: f32 = @floatFromInt(n % across + @as(usize, if (i < main_count) 3 else 0));
+            const down: f32 = @floatFromInt(n / across);
+            return .{ .x = g.grid.x + col * (g.main_w + g.col_gap), .y = g.grid.y + down * (g.row_h + g.row_gap), .w = g.main_w, .h = g.row_h };
+        }
+        if (i >= sci_first) return .{};
         const row: f32 = @floatFromInt(if (i < main_count) i / 4 else i - main_count);
         const y = g.grid.y + row * (g.row_h + g.row_gap);
         if (i >= main_count) return .{ .x = g.grid.x, .y = y, .w = g.rail_w, .h = g.row_h };
@@ -440,7 +550,8 @@ pub fn view(ui: *Ui, app: *App, given: Env) void {
     setMode(app, ui, dark);
     if (env.host) |h| {
         h.lightBars(!dark);
-        h.catchBack(app.sheet_open);
+        h.catchBack(app.sheet_open or app.science);
+        h.turn(if (app.science) .landscape else .portrait);
     }
 
     const look_t = app.look_t.get(ui);
@@ -464,6 +575,7 @@ pub fn view(ui: *Ui, app: *App, given: Env) void {
     keypad(ui, app, env, g);
     display(ui, app, env, g, &pal);
     lookButton(ui, app, env, g, &pal);
+    topWords(ui, app, env, g, &pal);
     toast(ui, app, env, g, &pal);
     sheet(ui, app, env, g, &pal, &quiet, &dot, sheet_t);
 }
@@ -546,6 +658,7 @@ fn keyLook(i: usize, look: theme.Look, cell: Rect, u: f32, pal: *const theme.Pal
                 .func => 0.36,
                 .op => 0.54,
                 .rail => 0.3,
+                .sci => 0.32,
             };
             var s = style(face, size * u);
             s.tabular = tabular;
@@ -556,6 +669,7 @@ fn keyLook(i: usize, look: theme.Look, cell: Rect, u: f32, pal: *const theme.Pal
                 .op => pal.op_ink,
                 .eq => pal.eq_ink,
                 .rail => pal.muted,
+                .sci => pal.sci_ink,
             };
             if (k.kind == .eq) {
                 const d = 0.84 * u;
@@ -580,6 +694,7 @@ fn keyLook(i: usize, look: theme.Look, cell: Rect, u: f32, pal: *const theme.Pal
                 .num, .op, .eq => 0.42,
                 .func => 0.34,
                 .rail => 0.3,
+                .sci => 0.3,
             };
             var s = style(face, size * u);
             s.tabular = tabular;
@@ -591,6 +706,7 @@ fn keyLook(i: usize, look: theme.Look, cell: Rect, u: f32, pal: *const theme.Pal
                 .op => .{ pal.op, pal.op_ink, pal.op_ink },
                 .eq => .{ pal.eq, pal.eq_ink, pal.eq_ink },
                 .rail => .{ Color.transparent, pal.muted, pal.ink },
+                .sci => .{ pal.sci, pal.sci_ink, pal.ink },
             };
             const fill, const ink, const light = c;
             return .{
@@ -619,7 +735,7 @@ fn keypad(ui: *Ui, app: *App, env: Env, g: Geo) void {
     var handles: [key_count]?zui.ui.drag.Handle = @splat(null);
     for (0..key_count) |i| {
         const cell = g.cell(i);
-        if (cell.w < 1 or (i >= main_count and rail_a <= 0 and !app.saved.settings.rail)) continue;
+        if (cell.w < 1 or (keys[i].kind == .rail and rail_a <= 0 and !app.saved.settings.rail)) continue;
         var name: [8]u8 = undefined;
         const h = ui.handle(std.fmt.bufPrint(&name, "key{d}", .{i}) catch unreachable, cell);
         handles[i] = h;
@@ -669,12 +785,13 @@ fn keypad(ui: *Ui, app: *App, env: Env, g: Geo) void {
     for (0..key_count) |i| {
         const cell = g.cell(i);
         if (cell.w < 1) continue;
-        const alpha: f32 = if (i >= main_count) rail_a else 1;
+        const in_rail = keys[i].kind == .rail;
+        const alpha: f32 = if (in_rail) rail_a else 1;
         if (alpha <= 0) continue;
         const kl = keyLook(i, app.saved.settings.look, cell, g.u, &pal_now);
         elementN(ui, "key", i);
-        if (i >= main_count) ui.list.pushClip(cell) catch |e| ui.fail(e);
-        defer if (i >= main_count) ui.list.popClip() catch |e| ui.fail(e);
+        if (in_rail) ui.list.pushClip(cell) catch |e| ui.fail(e);
+        defer if (in_rail) ui.list.popClip() catch |e| ui.fail(e);
         if (kl.face) |f| if (kl.face_color.a > 0) {
             box(ui, f, .{ .radius = kl.radius, .exponent = kl.exponent, .fill = faded(kl.face_color, alpha) }, null);
         };
@@ -757,6 +874,9 @@ fn hitKey(ui: *Ui, app: *App, g: Geo, i: usize, x: f32, y: f32) void {
 
 fn pressKey(ui: *Ui, app: *App, g: Geo, key: engine.Key) void {
     const calc = &app.saved.calc;
+    // A key takes the line back from "Copied".
+    app.copied = null;
+    app.copied_t.jump(0);
     if (key != .equals) {
         var answered: ?f64 = null;
         _ = calc.press(key, &answered);
@@ -767,7 +887,7 @@ fn pressKey(ui: *Ui, app: *App, g: Geo, key: engine.Key) void {
     // What the screen shows now, for the move.
     var sum_buf: [engine.max_shown]u8 = undefined;
     const sum = engine.show(calc.sum(), &sum_buf);
-    var res_buf: [engine.max_text + 2]u8 = undefined;
+    var res_buf: [engine.max_signed + 2]u8 = undefined;
     const res = previewText(calc, &res_buf);
     const disp_face: Face = if (app.saved.settings.look == .dot) .mono else .display;
     const sum_size = fitSize(ui, disp_face, sum, big_sum, 16, g.disp.w);
@@ -782,8 +902,8 @@ fn pressKey(ui: *Ui, app: *App, g: Geo, key: engine.Key) void {
     const was_bottom = app.scroll.value(ui.time()) < 1;
     app.scroll.jump(0) catch {};
     const old_lines = 1.22 * sum_size + 1.2 * res_size;
-    var ans_buf: [engine.max_text]u8 = undefined;
-    const answer = engine.format(v, &ans_buf);
+    var ans_buf: [engine.max_signed]u8 = undefined;
+    const answer = engine.signed(v, &ans_buf);
     const new_size = fitSize(ui, disp_face, answer, big_answer, 16, g.disp.w);
     const new_lines = 1.22 * new_size + 1.2 * 24.0;
     const items = app.hist.items();
@@ -798,12 +918,43 @@ fn pressKey(ui: *Ui, app: *App, g: Geo, key: engine.Key) void {
     app.save();
 }
 
-fn previewText(calc: *const engine.Calc, buf: *[engine.max_text + 2]u8) []const u8 {
+fn previewText(calc: *const engine.Calc, buf: *[engine.max_signed + 2]u8) []const u8 {
     const v = calc.preview() orelse return "";
-    var f: [engine.max_text]u8 = undefined;
-    const s = engine.format(v, &f);
+    var f: [engine.max_signed]u8 = undefined;
+    const s = engine.signed(v, &f);
     // "=10", without a space, as the sum above it.
     return std.fmt.bufPrint(buf, "={s}", .{s}) catch "";
+}
+
+// ── copying ─────────────────────────────────────────────────────────────────────────────────
+
+/// Copies what is held once it has been held long enough. The number goes without separators, as
+/// every program reads it.
+fn copyHeld(ui: *Ui, app: *App, env: Env) void {
+    const h = app.hold orelse return;
+    const due = h.at + ms(hold_copy_ms);
+    if (ui.time() < due) return ui.request(.{ .at = due });
+    app.hold = null;
+    const v = switch (h.what) {
+        .shown => app.saved.calc.value(),
+        .answer => |v| v,
+    } orelse return;
+    var buf: [engine.max_text]u8 = undefined;
+    if (!env.copy(engine.plain(v, &buf))) return;
+    app.held_done = true;
+    env.feel(.long_press);
+    app.copied = .{ .at = due, .answer = if (h.what == .answer) v else null };
+    app.copied_t.set(ui, 1, 0);
+}
+
+/// How much "Copied" shows in the line under the sum, 0 to 1.
+fn copiedNow(ui: *Ui, app: *App) f32 {
+    const c = app.copied orelse return 0;
+    const until = c.at + ms(copied_ms);
+    if (ui.time() < until) ui.request(.{ .at = until }) else app.copied_t.set(ui, 0, 0);
+    const a = app.copied_t.get(ui);
+    if (a <= 0 and app.copied_t.to == 0) app.copied = null;
+    return a;
 }
 
 // ── display ─────────────────────────────────────────────────────────────────────────────────
@@ -832,7 +983,6 @@ fn dayHeight(ui: *Ui) f32 {
 }
 
 fn display(ui: *Ui, app: *App, env: Env, g: Geo, pal: *const theme.Palette) void {
-    _ = env;
     const now = ui.time();
     const look = app.saved.settings.look;
     const calc = &app.saved.calc;
@@ -842,13 +992,13 @@ fn display(ui: *Ui, app: *App, env: Env, g: Geo, pal: *const theme.Palette) void
     // The sum (or the answer) and the line under it.
     var expr_buf: [engine.max_shown]u8 = undefined;
     const expr = if (calc.done and calc.len == 1 and calc.tokens[0] == .num)
-        engine.format(calc.tokens[0].num, expr_buf[0..engine.max_text])
+        engine.signed(calc.tokens[0].num, expr_buf[0..engine.max_signed])
     else
         engine.show(calc.sum(), &expr_buf);
     const empty = calc.len == 0;
     const expr_words = if (empty) "0" else expr;
     const expr_size = fitSize(ui, disp_face, expr_words, if (calc.done) big_answer else big_sum, 16, room);
-    var res_buf: [engine.max_text + 2]u8 = undefined;
+    var res_buf: [engine.max_signed + 2]u8 = undefined;
     const res: []const u8 = if (calc.failed) |f| f.text() else if (!calc.done) previewText(calc, &res_buf) else "";
     const res_size = fitSize(ui, disp_face, res, 24, 13, room);
     const res_line = 1.2 * res_size;
@@ -858,6 +1008,20 @@ fn display(ui: *Ui, app: *App, env: Env, g: Geo, pal: *const theme.Palette) void
     const expr_bottom = res_bottom - res_line;
     const scroll_rect: Rect = .{ .x = g.disp.x, .y = g.disp.y, .w = g.disp.w, .h = @max(expr_bottom - expr_line - g.disp.y, 0) };
 
+    // Holding the number copies it.
+    const shown: Rect = .{ .x = g.disp.x, .y = scroll_rect.bottom(), .w = g.disp.w, .h = res_bottom - scroll_rect.bottom() };
+    const hs = ui.handle("shown", shown);
+    while (ui.dragged(hs)) |d| switch (d.phase) {
+        .grab => app.hold = .{ .at = ui.eventTime(), .what = .shown },
+        .move => if (@max(@abs(d.dx), @abs(d.dy)) > scroll_slop) {
+            app.hold = null;
+        },
+        .release, .cancel => {
+            app.hold = null;
+            app.held_done = false;
+        },
+    };
+
     // The = move.
     var tape_p: f32 = 1;
     if (app.tape) |t| {
@@ -866,6 +1030,7 @@ fn display(ui: *Ui, app: *App, env: Env, g: Geo, pal: *const theme.Palette) void
     }
 
     history_rows(ui, app, g, scroll_rect, pal, tape_p, now);
+    copyHeld(ui, app, env);
 
     element(ui, "expr");
     ui.list.pushClip(.{ .x = g.safe.x, .y = g.disp.y, .w = g.safe.w, .h = g.disp.h + 12 }) catch |e| ui.fail(e);
@@ -879,7 +1044,14 @@ fn display(ui: *Ui, app: *App, env: Env, g: Geo, pal: *const theme.Palette) void
         rightLine(ui, style(disp_face, expr_size), expr_words, right, expr_bottom, expr_line, if (empty) pal.muted else pal.ink);
     }
     element(ui, "res");
-    rightLine(ui, style(disp_face, res_size), res, right, res_bottom, res_line, if (calc.failed != null) pal.err else pal.muted);
+    const copied_a = copiedNow(ui, app);
+    rightLine(ui, style(disp_face, res_size), res, right, res_bottom, res_line, faded(if (calc.failed != null) pal.err else pal.muted, 1 - copied_a));
+    if (app.copied) |c| {
+        var number: [engine.max_signed]u8 = undefined;
+        var buf: [engine.max_signed + 8]u8 = undefined;
+        const words = if (c.answer) |v| std.fmt.bufPrint(&buf, "Copied {s}", .{engine.signed(v, &number)}) catch "Copied" else "Copied";
+        rightLine(ui, style(disp_face, fitSize(ui, disp_face, words, 16, 11, room)), words, right, res_bottom, res_line, faded(pal.muted, copied_a));
+    }
     ui.list.popClip() catch |e| ui.fail(e);
 }
 
@@ -927,8 +1099,10 @@ fn history_rows(ui: *Ui, app: *App, g: Geo, area: Rect, pal: *const theme.Palett
             app.scroll_from = @floatCast(zui.motion.unrubber(app.scroll.value(ui.eventTime()), 0, most, area.h / 2));
             app.scroll_grab = .{ d.x, d.y };
             app.scrolling = false;
+            app.hold = if (rowAt(ui, app, items, area, d.y)) |v| .{ .at = ui.eventTime(), .what = .{ .answer = v } } else null;
         },
         .move => {
+            if (@max(@abs(d.dx), @abs(d.dy)) > scroll_slop) app.hold = null;
             if (!app.scrolling and @abs(d.dy) > scroll_slop) {
                 app.scrolling = true;
                 app.scroll_slop = std.math.copysign(scroll_slop, d.dy);
@@ -942,12 +1116,18 @@ fn history_rows(ui: *Ui, app: *App, g: Geo, area: Rect, pal: *const theme.Palett
                 if (here < 0 or here > most) {
                     app.scroll.throwTo(std.math.clamp(here, 0, most), d.velocity[1], ui.eventTime()) catch {};
                 } else app.scroll.fling(d.velocity[1], .{}, ui.eventTime()) catch {};
-            } else if (rowAt(ui, app, items, area, d.y)) |v| {
+            } else if (!app.held_done) if (rowAt(ui, app, items, area, d.y)) |v| {
                 pressKey(ui, app, g, .{ .use = v });
-            }
+            };
             app.scrolling = false;
+            app.hold = null;
+            app.held_done = false;
         },
-        .cancel => app.scrolling = false,
+        .cancel => {
+            app.scrolling = false;
+            app.hold = null;
+            app.held_done = false;
+        },
     };
     const offset = ui.followWithin(&app.scroll, 0, most).value;
 
@@ -958,7 +1138,7 @@ fn history_rows(ui: *Ui, app: *App, g: Geo, area: Rect, pal: *const theme.Palett
     const today = history.Day.of(history.nowMs());
     var y = area.bottom() + offset;
     var i = items.len;
-    var amount_buf: [engine.max_text]u8 = undefined;
+    var amount_buf: [engine.max_signed]u8 = undefined;
     while (i > 0) {
         i -= 1;
         const e = items[i];
@@ -976,7 +1156,7 @@ fn history_rows(ui: *Ui, app: *App, g: Geo, area: Rect, pal: *const theme.Palett
                 rightLine(ui, style(face, row_sum), e.sum, right, sum_bottom, sum_line, pal.muted);
             // The answer just given is shown big under it, not here.
             const a: f32 = if (newest) live_a else 1;
-            rightLine(ui, style(face, row_answer), engine.format(e.value, &amount_buf), right, sum_bottom + ans_line, ans_line, faded(pal.ink, 0.88 * a));
+            rightLine(ui, style(face, row_answer), engine.signed(e.value, &amount_buf), right, sum_bottom + ans_line, ans_line, faded(pal.ink, 0.88 * a));
         }
         // A heading over the first sum of each day.
         const day = history.Day.of(e.ms);
@@ -1063,6 +1243,34 @@ fn lookButton(ui: *Ui, app: *App, env: Env, g: Geo, pal: *const theme.Palette) v
     circle(ui, x0 + 18, cy, 8, pal.eq);
 }
 
+/// The words at the top left: "Science" upright; on its side "Basic", and how sin, cos and tan
+/// read their number.
+fn topWords(ui: *Ui, app: *App, env: Env, g: Geo, pal: *const theme.Palette) void {
+    const s: text.Style = .{ .face = Face.text.id(), .size = 13 };
+    const deg = app.saved.calc.angle == .deg;
+    const words = [_][]const u8{ if (g.wide) "Basic" else "Science", if (deg) "Deg" else "Rad" };
+    // Their boxes reach 12 round them, so the words line up with the display's edge.
+    var x = g.disp.x - 12;
+    for (words[0..if (g.wide) 2 else 1], 0..) |w, i| {
+        const r: Rect = .{ .x = x, .y = g.look_btn.y, .w = @max(text.measure(ui.fonts, s, w) + 24, 48), .h = 40 };
+        x = r.right();
+        const h = ui.handle(if (i == 0) "science" else "angle", r);
+        while (ui.dragged(h)) |d| switch (d.phase) {
+            .release => if (r.contains(d.x, d.y)) {
+                env.feel(.tick);
+                if (i == 0) app.science = !g.wide else {
+                    app.saved.calc.angle = if (deg) .rad else .deg;
+                    app.save();
+                }
+            },
+            else => {},
+        };
+        elementN(ui, "top", i);
+        if (h.held) box(ui, r.inset(4), .{ .radius = 16, .exponent = draw.circle_exponent, .fill = faded(pal.muted, 0.16) }, null);
+        _ = text.addText(&ui.list, ui.fonts, s, r.x + 12, r.y + (40 - lineOf(ui, s)) / 2, pal.muted, w, null) catch |e| ui.fail(e);
+    }
+}
+
 fn openSheet(app: *App, ui: *Ui, env: Env, open: bool) void {
     app.sheet_open = open;
     const v: f32 = if (open) 1 else 0;
@@ -1071,9 +1279,9 @@ fn openSheet(app: *App, ui: *Ui, env: Env, open: bool) void {
     _ = env;
 }
 
-/// The back gesture while the sheet is open: it closes.
+/// The back gesture: the sheet closes, or else the phone turns upright again.
 pub fn back(app: *App) void {
-    app.sheet_open = false;
+    if (app.sheet_open) app.sheet_open = false else app.science = false;
 }
 
 // ── the undo card ───────────────────────────────────────────────────────────────────────────
@@ -1101,9 +1309,10 @@ fn toast(ui: *Ui, app: *App, env: Env, g: Geo, pal: *const theme.Palette) void {
     const words_h = lineOf(ui, title) + 3 + lineOf(ui, sub);
     const btn_h = 10 + lineOf(ui, btn) + 10;
     const card: Rect = .{
-        .x = g.safe.x + 16,
+        .x = if (g.wide) g.safe.x + 10 else g.safe.x + 16,
         .y = g.safe.y + 60 - 10 * (1 - a),
-        .w = @max(g.safe.w - 32, 0),
+        // On its side it stays off the keys.
+        .w = @max(if (g.wide) g.grid.x - g.safe.x - 20 else g.safe.w - 32, 0),
         .h = 16 + @max(words_h, btn_h) + pad_b,
     };
     const btn_w = 18 + text.measure(ui.fonts, btn, "Undo") + 18;
@@ -1197,9 +1406,17 @@ fn sheet(ui: *Ui, app: *App, env: Env, g: Geo, pal: *const theme.Palette, quiet:
     const body_line = lineOf(ui, body);
     const opt_h = 7 + 28 + 7;
     const line_h = 10 + @max(6 + body_line + 6, body_line) + 10;
-    const sheet_h = 14 + 4 + head_line + 12 + 86 + 14 + 2 * opt_h + line_h + 26 + (g.win.h - g.safe.bottom());
+    // The left column is for upright: on its side its keys are all there.
+    const rail_h: f32 = if (g.wide) 0 else opt_h;
+    const sheet_h = 14 + 4 + head_line + 12 + 86 + 14 + rail_h + opt_h + line_h + 26 + (g.win.h - g.safe.bottom());
     const top = g.win.h - sheet_h * sheet_t;
-    const inner: Rect = .{ .x = g.safe.x + 20, .y = top + 14, .w = @max(g.safe.w - 40, 0), .h = sheet_h - 14 };
+    // As wide as upright at most, in the middle.
+    const panel_w = if (g.wide) @min(480, g.win.w) else g.win.w;
+    const panel_r: Rect = .{ .x = (g.win.w - panel_w) / 2, .y = top, .w = panel_w, .h = sheet_h };
+    const inner: Rect = if (g.wide)
+        .{ .x = panel_r.x + 20, .y = top + 14, .w = @max(panel_w - 40, 0), .h = sheet_h - 14 }
+    else
+        .{ .x = g.safe.x + 20, .y = top + 14, .w = @max(g.safe.w - 40, 0), .h = sheet_h - 14 };
     const col_w = @max(inner.w - 86 - 20, 0) / 2;
     const looks_y = inner.y + 4 + head_line + 12;
     const tiles = [3]Rect{
@@ -1208,7 +1425,7 @@ fn sheet(ui: *Ui, app: *App, env: Env, g: Geo, pal: *const theme.Palette, quiet:
         .{ .x = inner.right() - 86, .y = looks_y, .w = 86, .h = 86 },
     };
     const opt_y = looks_y + 86 + 14;
-    const feel_y = opt_y + opt_h;
+    const feel_y = opt_y + rail_h;
     const line_y = feel_y + opt_h;
     const clear_w = text.measure(ui.fonts, strong, "Clear");
     const clear_rect: Rect = .{ .x = inner.right() - 2 - clear_w - 12, .y = line_y, .w = clear_w + 14, .h = line_h };
@@ -1218,10 +1435,10 @@ fn sheet(ui: *Ui, app: *App, env: Env, g: Geo, pal: *const theme.Palette, quiet:
     if (app.sheet_open) {
         const hs = ui.handle("scrim", g.win);
         while (ui.dragged(hs)) |d| switch (d.phase) {
-            .release => if (d.y < top) openSheet(app, ui, env, false),
+            .release => if (!panel_r.contains(d.x, d.y)) openSheet(app, ui, env, false),
             else => {},
         };
-        const panel = ui.handle("sheet", .{ .x = 0, .y = top, .w = g.win.w, .h = sheet_h });
+        const panel = ui.handle("sheet", panel_r);
         while (ui.dragged(panel)) |_| {}
         for (tiles, 0..) |t, i| {
             var name: [8]u8 = undefined;
@@ -1247,16 +1464,18 @@ fn sheet(ui: *Ui, app: *App, env: Env, g: Geo, pal: *const theme.Palette, quiet:
                 else => {},
             };
         }
-        const opt_rect: Rect = .{ .x = inner.x, .y = opt_y, .w = inner.w, .h = opt_h };
-        const hr = ui.handle("rail", opt_rect);
-        while (ui.dragged(hr)) |d| switch (d.phase) {
-            .release => if (opt_rect.contains(d.x, d.y)) {
-                settings.rail = !settings.rail;
-                env.feel(if (settings.rail) .toggle_on else .toggle_off);
-                app.save();
-            },
-            else => {},
-        };
+        if (!g.wide) {
+            const opt_rect: Rect = .{ .x = inner.x, .y = opt_y, .w = inner.w, .h = opt_h };
+            const hr = ui.handle("rail", opt_rect);
+            while (ui.dragged(hr)) |d| switch (d.phase) {
+                .release => if (opt_rect.contains(d.x, d.y)) {
+                    settings.rail = !settings.rail;
+                    env.feel(if (settings.rail) .toggle_on else .toggle_off);
+                    app.save();
+                },
+                else => {},
+            };
+        }
         const feel_rect: Rect = .{ .x = inner.x, .y = feel_y, .w = inner.w, .h = opt_h };
         const hf = ui.handle("vibrate", feel_rect);
         while (ui.dragged(hf)) |d| switch (d.phase) {
@@ -1287,7 +1506,7 @@ fn sheet(ui: *Ui, app: *App, env: Env, g: Geo, pal: *const theme.Palette, quiet:
     if (sheet_t <= 0) return;
 
     element(ui, "sheet");
-    box(ui, .{ .x = 0, .y = top, .w = g.win.w, .h = sheet_h + 40 }, .{ .radius = 26, .exponent = draw.circle_exponent, .fill = pal.sheet }, null);
+    box(ui, .{ .x = panel_r.x, .y = top, .w = panel_w, .h = sheet_h + 40 }, .{ .radius = 26, .exponent = draw.circle_exponent, .fill = pal.sheet }, null);
     _ = text.addText(&ui.list, ui.fonts, head, inner.x, inner.y + 4, pal.muted, "Look", null) catch |e| ui.fail(e);
 
     lookTile(ui, app, tiles[0], .quiet, quiet, 0);
@@ -1295,7 +1514,7 @@ fn sheet(ui: *Ui, app: *App, env: Env, g: Geo, pal: *const theme.Palette, quiet:
     modeTile(ui, app, tiles[2]);
 
     element(ui, "options");
-    switchRow(ui, inner, opt_y, opt_h, body, pal, "Left column", app.switch_bg.get(ui), app.switch_knob.get(ui));
+    if (!g.wide) switchRow(ui, inner, opt_y, opt_h, body, pal, "Left column", app.switch_bg.get(ui), app.switch_knob.get(ui));
     element(ui, "vibrate");
     switchRow(ui, inner, feel_y, opt_h, body, pal, "Vibration", app.feel_bg.get(ui), app.feel_knob.get(ui));
 
@@ -1307,7 +1526,7 @@ fn sheet(ui: *Ui, app: *App, env: Env, g: Geo, pal: *const theme.Palette, quiet:
 fn switchRow(ui: *Ui, inner: Rect, y: f32, h: f32, body: text.Style, pal: *const theme.Palette, words: []const u8, on_bg: f32, knob: f32) void {
     _ = text.addText(&ui.list, ui.fonts, body, inner.x + 2, y + (h - lineOf(ui, body)) / 2, pal.ink, words, null) catch |e| ui.fail(e);
     const sw: Rect = .{ .x = inner.right() - 2 - 46, .y = y + 7, .w = 46, .h = 28 };
-    box(ui, sw, .{ .radius = 14, .exponent = draw.circle_exponent, .fill = Color.hexAlpha(0x7f7f7f, 0.3).mix(pal.accent, on_bg) }, null);
+    box(ui, sw, .{ .radius = 14, .exponent = draw.circle_exponent, .fill = Color.hexAlpha(0x7f7f7f, 0.3).mix(pal.eq, on_bg) }, null);
     const kx = sw.x + 3 + 18 * knob;
     box(ui, .{ .x = kx, .y = sw.y + 3, .w = 22, .h = 22 }, .{ .radius = 11, .exponent = draw.circle_exponent, .fill = .white }, .{ .dy = 1, .blur = 3, .color = Color.black.withAlpha(0.3) });
 }

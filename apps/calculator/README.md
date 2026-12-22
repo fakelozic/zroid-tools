@@ -10,12 +10,17 @@ engine.
 - Precedence and brackets: the `( )` key opens or closes the right one, open brackets close
   themselves at the end, and implicit multiplication works (`2π`, `2(3)`, `3√(4)`).
 - Percent works the way people use it: `200 + 10%` is 220, and `50%` is 0.5.
-- An optional left column adds π, xʸ, √, x² and ±.
+- **Science** turns the phone on its side and adds fifteen keys: sin, cos, tan, ln, log, √, x²,
+  xʸ, n!, π, e, mod, ±, eˣ and 1/x, with **Deg** / **Rad** beside **Basic**. Basic or the back
+  gesture turns it upright again and keeps the sum. Upright it stays an everyday calculator.
+- Hold the number, or a sum in the history, to copy its answer.
+- Numbers too large or small to write out are shown as `1.049e-9`.
+- An optional left column (upright) adds π, xʸ, √, x² and ±.
 - Keys act as soon as they go down, with a haptic tick down and up. The sheet's **Vibration**
   switch turns every haptic off (they also follow the phone's own touch-feedback setting). `=` moves the sum up into the
   history as the answer rises into its place.
 - Two looks in the sheet, each light, dark or following the system:
-  - **Quiet**: no key faces, only light Inter labels, and a solid papaya `=`. A press lights the
+  - **Quiet**: no key faces, only Inter labels, and a solid papaya `=`. A press lights the
     label and gathers dots round it.
   - **Dot**: tiles with continuous corners, JetBrains Mono digits and a red `=`. A press runs
     light out from the finger inside the tile.

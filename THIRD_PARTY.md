@@ -33,11 +33,10 @@ licences. Each is listed here with where it lives in this repository.
   `build.zig.zon` names): zui draws it, rasterises its text with the same font-rs port (Apache
   License 2.0) as above, and supplies its Inter faces (Inter's `InterVariable.ttf`, SIL Open Font
   License 1.1, listed in zui's own `THIRD_PARTY.md`).
-- **JetBrains Mono (SIL Open Font License 1.1):** `apps/calculator/src/fonts/JetBrainsMono-Regular.ttf`,
-  JetBrains Mono Regular by The JetBrains Mono Project Authors
-  (<https://github.com/JetBrains/JetBrainsMono>), in a Nerd Fonts build (its name table says
-  "JetBrainsMono NF") without hinting and without any of Nerd Fonts' icon glyphs: it holds only
-  JetBrains Mono's own letters. Licence in `apps/calculator/src/fonts/LICENSE-JetBrainsMono.txt`.
+- **JetBrains Mono (SIL Open Font License 1.1):** `apps/calculator/src/fonts/JetBrainsMono-Medium.ttf`,
+  JetBrains Mono Medium 2.304 by The JetBrains Mono Project Authors
+  (<https://github.com/JetBrains/JetBrainsMono>), cut down to the letters, digits and signs the app
+  can show, without hinting or ligatures. Licence in `apps/calculator/src/fonts/LICENSE-JetBrainsMono.txt`.
 
 ## The kit (`shared/android/kit`)
 

@@ -17,12 +17,16 @@ const ms = zui.motion.ms;
 pub const size: [2]u32 = .{ 463, 1030 };
 pub const scale: zui.draw.Scale = .{ .per120 = 281 };
 pub const insets: zui.android.Insets = .{ .top = 41, .bottom = 20 };
+/// The same phone on its side: the camera's cutout is at the left.
+pub const side_size: [2]u32 = .{ size[1], size[0] };
+pub const side_insets: zui.android.Insets = .{ .left = 41, .top = 28, .bottom = 20 };
 
 pub const Scene = struct {
     name: []const u8,
     look: @import("theme.zig").Look = .quiet,
     night: bool = true,
     rail: bool = false,
+    side: bool = false,
     run: *const fn (*Play) anyerror!void = idle,
 };
 
@@ -44,6 +48,17 @@ pub const scenes = [_]Scene{
     .{ .name = "quiet-undo", .run = clearDone },
     .{ .name = "rail-opening", .run = railMid },
     .{ .name = "dot-hold-ac", .look = .dot, .run = holdAcMid },
+    .{ .name = "quiet-copied", .run = copiedAnswer },
+    .{ .name = "dot-copied-row-light", .look = .dot, .night = false, .run = copiedRow },
+    .{ .name = "science-quiet-dark", .side = true },
+    .{ .name = "science-quiet-light", .side = true, .night = false },
+    .{ .name = "science-dot-dark", .side = true, .look = .dot, .run = scienceSum },
+    .{ .name = "science-dot-light", .side = true, .look = .dot, .night = false, .run = scienceSum },
+    // The left column's switch changes nothing here.
+    .{ .name = "science-press", .side = true, .rail = true, .run = pressSin },
+    .{ .name = "science-equals", .side = true, .run = equalsMid },
+    .{ .name = "science-sheet", .side = true, .run = openSheet },
+    .{ .name = "science-undo", .side = true, .look = .dot, .run = clearDone },
 };
 
 /// One scene being played.
@@ -75,7 +90,7 @@ pub const Play = struct {
 
     fn geo(p: *Play) screen.Geo {
         const s = p.app.saved.settings;
-        return .of(size, insets, s.look, if (s.rail) 1 else 0);
+        return .of(p.h.size, p.env.insets, s.look, if (s.rail) 1 else 0);
     }
 
     /// Presses and lets go of key `i` (the order in `screen.keys`), in its middle.
@@ -84,6 +99,32 @@ pub const Play = struct {
         p.h.press(c.x + c.w / 2, c.y + c.h / 2);
         try p.frame();
         p.h.release(c.x + c.w / 2, c.y + c.h / 2);
+        try p.frame();
+    }
+
+    /// Presses the key that says `words`: on its side the science one, not the left column's.
+    pub fn say(p: *Play, words: []const u8) !void {
+        const g = p.geo();
+        for (screen.keys, 0..) |k, i| if (std.mem.eql(u8, k.words, words) and g.cell(i).w > 0) return p.key(i);
+        return error.NoSuchKey;
+    }
+
+    /// Taps the middle of what is called `name`.
+    pub fn tapOn(p: *Play, name: []const u8) !void {
+        const h = try p.h.handle(name);
+        try p.tap(h.rect.x + h.rect.w / 2, h.rect.y + h.rect.h / 2);
+    }
+
+    /// The back gesture, after which zui draws anew.
+    pub fn back(p: *Play) void {
+        screen.back(p.app);
+        p.h.ui.refresh();
+    }
+
+    /// The phone turns, as it does a moment after it is asked to.
+    pub fn turn(p: *Play, side: bool) !void {
+        try p.h.resize(if (side) side_size else size);
+        p.env.insets = if (side) side_insets else insets;
         try p.frame();
     }
 
@@ -159,6 +200,38 @@ fn railMid(p: *Play) !void {
     try p.wait(150);
 }
 
+/// = and then its answer held until it is copied, and let go.
+fn copiedAnswer(p: *Play) !void {
+    try equalsDone(p);
+    const g = p.geo();
+    try holdAt(p, g.disp.right() - 20, g.disp.bottom() - 50, 700);
+}
+
+fn copiedRow(p: *Play) !void {
+    const h = try p.h.handle("history");
+    try holdAt(p, h.rect.right() - 20, h.rect.bottom() - 20, 700);
+}
+
+fn holdAt(p: *Play, x: f32, y: f32, t: u64) !void {
+    p.h.press(x, y);
+    try p.frame();
+    try p.wait(t);
+    p.h.release(x, y);
+    try p.frame();
+}
+
+fn scienceSum(p: *Play) !void {
+    for ([_][]const u8{ "AC", "√", "2", "( )", "×", "sin", "4", "5" }) |w| try p.say(w);
+    try p.settle();
+}
+
+fn pressSin(p: *Play) !void {
+    const c = p.geo().cell(screen.sci_first);
+    p.h.press(c.x + c.w * 0.3, c.y + c.h * 0.4);
+    try p.frame();
+    try p.wait(90);
+}
+
 /// A day's worth of sums, as the prototype seeds them, and a sum being typed.
 fn seed(app: *screen.App) !void {
     const now = history.nowMs();
@@ -181,15 +254,18 @@ fn seed(app: *screen.App) !void {
     }
 }
 
+/// What the scenes copied last.
+var clip: screen.Clip = .{};
+
 /// Plays `scene` and returns the harness at its last frame (deinit it).
 pub fn play(gpa: std.mem.Allocator, scene: Scene, h: *Harness, fonts: *const zui.text.Fonts, app: *screen.App) !void {
-    try h.init(gpa, .{ .size = size, .scale = scale, .fonts = fonts });
+    try h.init(gpa, .{ .size = if (scene.side) side_size else size, .scale = scale, .fonts = fonts });
     errdefer h.deinit();
     app.* = .init(gpa);
     errdefer app.deinit();
     try seed(app);
     app.saved.settings = .{ .look = scene.look, .rail = scene.rail };
-    var p: Play = .{ .h = h, .app = app, .env = .{ .insets = insets, .night = scene.night } };
+    var p: Play = .{ .h = h, .app = app, .env = .{ .insets = if (scene.side) side_insets else insets, .night = scene.night, .clip = &clip } };
     try p.frame();
     try scene.run(&p);
 }
@@ -263,7 +339,7 @@ test "Undo after Clear puts the cleared sums back before the ones worked out sin
 fn playCounted(scene: Scene, h: *Harness, app: *screen.App, felt: *u32) !Play {
     const fonts = &test_fonts;
     try play(std.testing.allocator, scene, h, fonts, app);
-    return .{ .h = h, .app = app, .env = .{ .insets = insets, .night = scene.night, .felt = felt } };
+    return .{ .h = h, .app = app, .env = .{ .insets = if (scene.side) side_insets else insets, .night = scene.night, .felt = felt, .clip = &clip } };
 }
 
 var test_fonts: zui.text.Fonts = undefined;
@@ -345,8 +421,159 @@ test "the Vibration switch silences every haptic, and is felt as it comes back o
     try std.testing.expect(app.saved.settings.vibrate);
     try std.testing.expectEqual(@as(u32, 3), felt);
     try p.tap(row.rect.x + row.rect.w / 2, row.rect.y + row.rect.h / 2);
-    screen.back(&app);
+    p.back();
     try p.settle();
     try p.key(13);
     try std.testing.expectEqual(@as(u32, 3), felt);
+}
+
+test "holding the answer copies it; holding a sum in the history copies its answer and doesn't use it" {
+    test_fonts = fonts_mod.make();
+    var h: Harness = undefined;
+    var app: screen.App = undefined;
+    var felt: u32 = 0;
+    var p = try playCounted(.{ .name = "t" }, &h, &app, &felt);
+    defer h.deinit();
+    defer app.deinit();
+    const g = p.geo();
+    const x = g.disp.right() - 20;
+    const y = g.disp.bottom() - 50;
+
+    // While typing, what the sum comes to so far.
+    try holdAt(&p, x, y, 500);
+    try std.testing.expectEqualStrings("99", clip.words());
+    try std.testing.expectEqual(@as(u32, 1), felt);
+    try std.testing.expectEqual(@as(usize, 6), app.saved.calc.len);
+
+    // Too short, or moved off: nothing.
+    clip = .{};
+    try holdAt(&p, x, y, 300);
+    p.h.press(x, y);
+    try p.frame();
+    p.h.move(x - 30, y);
+    try p.frame();
+    try p.wait(800);
+    p.h.release(x - 30, y);
+    try p.frame();
+    try std.testing.expectEqualStrings("", clip.words());
+    try std.testing.expectEqual(@as(u32, 1), felt);
+
+    // A big answer has no separators.
+    try p.key(0);
+    for ([_][]const u8{ "1", "2", "3", "4", "5", "×", "1", "0", "=" }) |w| try p.say(w);
+    try p.settle();
+    try holdAt(&p, x, y, 500);
+    try std.testing.expectEqualStrings("123450", clip.words());
+    try std.testing.expect(app.copied != null);
+    // "Copied" goes by itself.
+    try p.wait(2000);
+    try std.testing.expect(app.copied == null);
+
+    // The newest sum in the history: copied, and the sum on screen stays.
+    try p.key(0);
+    try p.say("7");
+    const rows = try p.h.handle("history");
+    try holdAt(&p, x, rows.rect.bottom() - 20, 500);
+    try std.testing.expectEqualStrings("123450", clip.words());
+    try std.testing.expectEqual(@as(usize, 1), app.saved.calc.len);
+    // A key takes the line back at once.
+    try p.say("8");
+    try std.testing.expect(app.copied == null);
+    // A tap still uses it.
+    try p.key(0);
+    try p.tap(x, rows.rect.bottom() - 20);
+    try std.testing.expectEqual(@as(f64, 123450), app.saved.calc.tokens[0].num);
+
+    // Nothing there: nothing copied, nothing felt.
+    try p.key(0);
+    clip = .{};
+    const before = felt;
+    try holdAt(&p, x, y, 800);
+    try std.testing.expectEqualStrings("", clip.words());
+    try std.testing.expectEqual(before, felt);
+}
+
+test "Science turns it on its side with fifteen more keys; Basic and back turn it upright with the sum kept" {
+    test_fonts = fonts_mod.make();
+    var h: Harness = undefined;
+    var app: screen.App = undefined;
+    var felt: u32 = 0;
+    var p = try playCounted(.{ .name = "t" }, &h, &app, &felt);
+    defer h.deinit();
+    defer app.deinit();
+    try std.testing.expectError(error.NoSuchKey, p.say("sin"));
+    try p.key(0);
+    try p.tapOn("science");
+    try std.testing.expect(app.science);
+    // Until the window has turned it is drawn, and works, upright.
+    try std.testing.expect(!p.geo().wide);
+    try p.say("3");
+    try p.turn(true);
+    for ([_][]const u8{ "0", "+", "sin", "3", "0", "=" }) |w| try p.say(w);
+    try std.testing.expectEqual(@as(f64, 30.5), app.saved.calc.tokens[0].num);
+
+    // Radians, kept for the next sum.
+    try p.tapOn("angle");
+    try std.testing.expectEqual(engine.Angle.rad, app.saved.calc.angle);
+    for ([_][]const u8{ "AC", "sin", "π", "=" }) |w| try p.say(w);
+    try std.testing.expectEqual(@as(f64, 0), app.saved.calc.tokens[0].num);
+
+    // Every key is on the screen, clear of the others and of the display.
+    const g = p.geo();
+    for (0..screen.keys.len) |i| {
+        const a = g.cell(i);
+        if (i >= 20 and i < screen.sci_first) {
+            try std.testing.expectEqual(@as(f32, 0), a.w);
+            continue;
+        }
+        try std.testing.expect(a.w > 48 and a.h > 48);
+        try std.testing.expect(a.x >= g.disp.right() and a.y >= g.safe.y and a.right() <= g.safe.right() + 0.01 and a.bottom() <= g.safe.bottom() + 0.01);
+        for (0..i) |k| {
+            const b = g.cell(k);
+            if (b.w == 0) continue;
+            try std.testing.expect(a.x >= b.right() - 0.01 or b.x >= a.right() - 0.01 or a.y >= b.bottom() - 0.01 or b.y >= a.bottom() - 0.01);
+        }
+    }
+
+    // Back closes the sheet first, then turns it.
+    try openSheet(&p);
+    p.back();
+    try std.testing.expect(app.science and !app.sheet_open);
+    try p.settle();
+    p.back();
+    try std.testing.expect(!app.science);
+    app.science = true;
+    try p.tapOn("science");
+    try std.testing.expect(!app.science);
+    for ([_][]const u8{ "AC", "5", "n!" }) |w| try p.say(w);
+    try p.turn(false);
+    try p.say("=");
+    try std.testing.expectEqual(@as(f64, 120), app.saved.calc.tokens[0].num);
+}
+
+test "started again in the same process, it has every sum once" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [128]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var app: screen.App = .init(gpa);
+    defer app.deinit();
+    app.load(dir);
+    try std.testing.expectEqual(@as(usize, 0), app.hist.items().len);
+    try app.hist.add("6×7", 42, 1);
+    try app.hist.add("8×8", 64, 2);
+    app.saved.settings.look = .quiet;
+    app.save();
+    // As Android leaves it: on its side, a finger down, the sums still there.
+    app.science = true;
+    app.held_done = true;
+    for (0..3) |_| {
+        app.load(dir);
+        try std.testing.expectEqual(@as(usize, 2), app.hist.items().len);
+        try std.testing.expectEqualStrings("8×8", app.hist.items()[1].sum);
+        try std.testing.expectEqual(.quiet, app.saved.settings.look);
+        try std.testing.expect(!app.science and !app.held_done);
+        app.save();
+    }
 }
