@@ -43,6 +43,8 @@ pub const Exposure = union(enum) {
 
 pub const Controls = struct {
     focus: Focus = .auto,
+    /// Where exposure is measured (0..1 of the picture as on screen; null: all of it).
+    meter: ?[2]f32 = null,
     /// Exposure held as it is (with focus held at a point: "AE/AF lock").
     lock: bool = false,
     exposure: Exposure = .{ .auto = 0 },
@@ -577,25 +579,17 @@ pub const Camera = struct {
         const none = [5]i32{ 0, 0, 0, 0, 0 };
         if (self.caps.lamp)
             try setU8(req, c.ACAMERA_FLASH_MODE, if (self.controls.light == .torch) c.ACAMERA_FLASH_MODE_TORCH else c.ACAMERA_FLASH_MODE_OFF);
+        try setI32s(req, c.ACAMERA_CONTROL_AE_REGIONS, &(if (self.controls.meter) |p| self.regionAt(p) else none));
         if (!self.has_af) {
-            // Fixed focus: a tap still sets where exposure is measured.
             try setU8(req, c.ACAMERA_CONTROL_AF_MODE, c.ACAMERA_CONTROL_AF_MODE_OFF);
-            const region = switch (self.controls.focus) {
-                .point => |p| self.regionAt(p),
-                else => none,
-            };
-            try setI32s(req, c.ACAMERA_CONTROL_AE_REGIONS, &region);
         } else switch (self.controls.focus) {
             .auto => {
                 try setU8(req, c.ACAMERA_CONTROL_AF_MODE, c.ACAMERA_CONTROL_AF_MODE_CONTINUOUS_PICTURE);
                 try setI32s(req, c.ACAMERA_CONTROL_AF_REGIONS, &none);
-                try setI32s(req, c.ACAMERA_CONTROL_AE_REGIONS, &none);
             },
             .point => |p| {
-                const region = self.regionAt(p);
                 try setU8(req, c.ACAMERA_CONTROL_AF_MODE, c.ACAMERA_CONTROL_AF_MODE_AUTO);
-                try setI32s(req, c.ACAMERA_CONTROL_AF_REGIONS, &region);
-                try setI32s(req, c.ACAMERA_CONTROL_AE_REGIONS, &region);
+                try setI32s(req, c.ACAMERA_CONTROL_AF_REGIONS, &self.regionAt(p));
             },
             .manual => |diopters| {
                 try setU8(req, c.ACAMERA_CONTROL_AF_MODE, c.ACAMERA_CONTROL_AF_MODE_OFF);

@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const low_light = @import("low_light.zig");
+const tap_focus = @import("tap_focus.zig");
 const c = @import("c");
 const main = @import("main.zig");
 const log = @import("log.zig");
@@ -77,6 +78,13 @@ const Ring = struct {
     p: [2]f32,
     at: u64,
     locked: bool,
+    /// The lens is still on its way, and the exposure as it was before the tap (tap_focus.zig).
+    first: ?tap_focus.Run = null,
+
+    /// Where exposure is measured now.
+    fn meter(r: *const Ring) ?[2]f32 {
+        return if (r.first) |f| f.meter else r.p;
+    }
 };
 
 const long_press_ns = 450 * std.time.ns_per_ms;
@@ -420,6 +428,9 @@ pub const App = struct {
         // Nothing to draw while the screen is all white.
         if (!self.shot.fillsScreen()) self.dirty = true;
         self.frames_seen +%= 1;
+        if (self.ring) |*r| if (r.first) |*first| {
+            if (first.done(self.camera.status.afState(), log.now())) self.exposeRing();
+        };
         if (self.meter_wait > 0) {
             self.meter_wait -= 1;
             return;
@@ -430,7 +441,7 @@ pub const App = struct {
         // A light for the photo lets the lock go: it was made without that light.
         const locked = if (self.ring) |r| r.locked and !self.shot.active() else false;
         // Spot exposure steers the camera's own AE: wait for it to land before judging again.
-        const need_spot = self.ring != null and !locked and !need_ae and !self.shot.active() and !self.camera.status.aeSettling();
+        const need_spot = self.ring != null and self.ring.?.first == null and !locked and !need_ae and !self.shot.active() and !self.camera.status.aeSettling();
         const need_wb = self.camera.hasTrueColor() and self.balance == null and !locked;
         const period: u32 = if ((need_wb and self.wb_frames < 8) or need_spot) 2 else 4;
         if ((need_ae or need_spot or need_wb) and self.frames_seen % period == 0) self.meter(need_ae, need_spot, need_wb);
@@ -551,6 +562,7 @@ pub const App = struct {
             out.focus = .{ .manual = focus.diopters(self.dial_p) };
         } else if (self.ring) |r| {
             out.focus = .{ .point = r.p };
+            out.meter = r.meter();
             out.lock = r.locked and !self.unlocked;
         }
         out.light = light.request(self.light, self.camera.caps, self.metering(), if (self.shot.active()) self.shot.plan else null);
@@ -907,10 +919,30 @@ pub const App = struct {
             return;
         };
         self.manual = false;
-        self.tap_ev = 0;
-        self.ring = .{ .x = x, .y = y, .p = p, .at = log.now(), .locked = false };
+        const now = log.now();
+        const before: ?[2]f32 = if (self.ring) |*r| r.meter() else null;
+        const first: ?tap_focus.Run = if (self.focusesFirst(p)) .{ .at = now, .meter = before } else null;
+        if (first == null) self.tap_ev = 0;
+        self.ring = .{ .x = x, .y = y, .p = p, .at = now, .locked = false, .first = first };
         self.settle();
         self.send(.start);
+    }
+
+    /// The lens can go to `p` before the exposure does.
+    fn focusesFirst(self: *App, p: [2]f32) bool {
+        if (!self.camera.has_af or self.metering() != .camera) return false;
+        const m = self.gpu.measure(self.camera.orientation, self.camera.front, p, .{ 1, 1 }, null) orelse return false;
+        return tap_focus.visible(m.spot_luma);
+    }
+
+    /// The exposure follows the lens to the tapped point.
+    fn exposeRing(self: *App) void {
+        if (self.ring) |*r| if (r.first != null) {
+            r.first = null;
+            self.tap_ev = 0;
+            self.settle();
+            self.send(.none);
+        };
     }
 
     /// Manual focus on or off. On, the dial starts where the autofocus had the lens.
@@ -1150,6 +1182,8 @@ pub const App = struct {
             self.unlocked = true;
             self.relock_by = 0;
         };
+        // The light is metered at the tapped point, wherever the lens is by now.
+        self.exposeRing();
         // The pre-flash would send continuous autofocus searching: hold it for the run.
         const holds_focus = plan == .precapture and self.camera.has_af and !self.manual and self.ring == null;
         self.camera.watch(true);

@@ -32,7 +32,9 @@ own until zui has an Android layer.
   for at least 300 ms. The shutter never waits for this. Moving subjects can blur, so choose
   a faster shutter for action. Manual controls, exposure lock and RAW bypass this adjustment.
 - **Focus.**
-  - Tap to focus and set exposure there. Tap the ring again to go back to automatic.
+  - Tap to focus and set exposure there. Tap the ring again to go back to automatic. The lens goes
+    first and the exposure follows (doing both at once holds the lens back for up to a second),
+    unless the point is close to white or black.
   - Hold to lock focus and exposure (AE/AF lock).
   - FOCUS → manual focus dial, with focus peaking (sharp edges glow green) and a zoomed loupe.
 - **Pro controls** in the row under the picture: ISO, shutter, focus, white balance, EV.
@@ -143,6 +145,7 @@ To read the app's log: `adb logcat -s still`
 | `src/low_light.zig` | Motion check and low-light exposure selection |
 | `src/camera.zig` | Camera2 (NDK): live picture, photos, RAW, controls |
 | `src/controls.zig` | the pro controls' stops, dials and buttons |
+| `src/tap_focus.zig` | after a tap: when the exposure may follow the lens (tested on the PC) |
 | `src/focus.zig` | the focus ring and the manual focus dial |
 | `src/overlay.zig` | grid, level, icons |
 | `src/gpu.zig` | EGL / OpenGL ES 3 drawing |

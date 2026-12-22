@@ -8,6 +8,7 @@ test {
     _ = @import("light.zig");
     _ = @import("low_light.zig");
     _ = @import("shutter.zig");
+    _ = @import("tap_focus.zig");
     _ = @import("text_bake.zig");
     _ = @import("work_queue.zig");
 }
