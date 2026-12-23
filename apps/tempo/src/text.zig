@@ -16,7 +16,7 @@
 //!
 //! Tempo's own: the styles; the GPU atlas (one R8 texture shared with the icons, each glyph drawn
 //! 1:1 at whole device pixels, four quarter-pixel phases for UI sizes); finer curves than zui's
-//! default (`glass_upgrade.quad_tolerance`); cap heights; the fixed character set, with "?" for
+//! default (`shaders.quad_tolerance`); cap heights; the fixed character set, with "?" for
 //! anything outside it; tracking between letters (zui's spacing also follows the last one);
 //! and a cut that drops spaces before its "…".
 //!
@@ -27,7 +27,7 @@
 //! positions and cuts against `zui.text.measure`, `zui.text.Pen` and `zui.text.fit` bit for bit.
 //!
 //! Fonts (subset to Latin, SIL OFL, see fonts/LICENSE-*): Inter for the interface, Inter Display
-//! Light for the big numbers, Noto Serif Italic for the voice.
+//! Light for the big numbers.
 
 const std = @import("std");
 const zui = @import("zui");
@@ -37,18 +37,17 @@ const gpu = @import("gpu.zig");
 const Color = @import("color.zig").Color;
 const log = @import("log.zig");
 const icons = @import("icons.zig");
-const gu = @import("glass_upgrade.zig");
+const shaders = @import("shaders.zig");
 pub const IconId = icons.Id;
 
 /// The faces, in the order they are added to zui's `Fonts` (the enum's value is the face id).
-pub const FaceId = enum(u8) { regular, medium, semibold, display, serif };
+pub const FaceId = enum(u8) { regular, medium, semibold, display };
 
 const font_files = [_][]const u8{
     @embedFile("fonts/Inter-Regular.ttf"),
     @embedFile("fonts/Inter-Medium.ttf"),
     @embedFile("fonts/Inter-SemiBold.ttf"),
     @embedFile("fonts/InterDisplay-Light.ttf"),
-    @embedFile("fonts/NotoSerif-Italic.ttf"),
 };
 
 /// Beyond ASCII 32..126.
@@ -60,35 +59,29 @@ const fallback = '?' - 32;
 const ellipsis_index = ascii_count + std.mem.findScalar(u21, &extras, 0x2026).?;
 
 pub const Style = enum {
-    wordmark,
+    title,
     headline,
     timer,
-    stat,
     body,
     body_med,
     label,
     small,
-    caps,
     button,
-    mono,
     tiny,
 };
 
 const Spec = struct { face: FaceId, size: f32, tracking: f32 = 0, tabular: bool = false, digits_only: bool = false, subpixel: bool = false };
 
 const specs = std.enums.EnumArray(Style, Spec).init(.{
-    .wordmark = .{ .face = .serif, .size = 27 },
-    .headline = .{ .face = .serif, .size = 21 },
-    .timer = .{ .face = .display, .size = 78, .tabular = true, .digits_only = true, .tracking = -0.01 },
-    .stat = .{ .face = .display, .size = 38, .tabular = true, .tracking = -0.005 },
+    .title = .{ .face = .semibold, .size = 28, .tracking = -0.02 },
+    .headline = .{ .face = .semibold, .size = 20, .tracking = -0.012 },
+    .timer = .{ .face = .display, .size = 84, .tabular = true, .digits_only = true, .tracking = -0.02 },
     .body = .{ .face = .regular, .size = 16, .subpixel = true },
     .body_med = .{ .face = .medium, .size = 16, .subpixel = true },
-    .label = .{ .face = .medium, .size = 14, .subpixel = true },
-    .small = .{ .face = .regular, .size = 13.5, .subpixel = true },
-    .caps = .{ .face = .semibold, .size = 11, .tracking = 0.09, .subpixel = true },
+    .label = .{ .face = .medium, .size = 14, .tabular = true, .subpixel = true },
+    .small = .{ .face = .regular, .size = 13.5, .tabular = true, .subpixel = true },
     .button = .{ .face = .semibold, .size = 17, .subpixel = true },
-    .mono = .{ .face = .medium, .size = 12.5, .tabular = true, .subpixel = true },
-    .tiny = .{ .face = .medium, .size = 11, .tabular = true, .subpixel = true },
+    .tiny = .{ .face = .medium, .size = 11.5, .tabular = true, .subpixel = true },
 });
 
 const subpixel_phases = 4;
@@ -97,8 +90,8 @@ const subpixel_phases = 4;
 const atlas_w: u32 = 2048;
 /// The most rows the atlas may take, if the GPU allows that many. GLES 3 promises only 2048.
 const atlas_cap_h: u32 = 8192;
-/// The biggest glyph box rasterised, a side, in device pixels: a 78 dp timer digit at dp 6 needs
-/// about 770. (The fixed 640 before dropped the timer from dp 5 up without a word.)
+/// The biggest glyph box rasterised, a side, in device pixels: an 84 dp timer digit at dp 6 needs
+/// about 830. (The fixed 640 before dropped the timer from dp 5 up without a word.)
 const most_side: usize = 1536;
 
 /// Where a glyph's ink is in the atlas. Its advance and kerning are in the face's tables.
@@ -162,8 +155,10 @@ pub const Text = struct {
         // The atlas grows down to the GPU's limit: a 2048-row cap overflowed on dense screens
         // (a Galaxy S24 Ultra drew no text or icons at all).
         const max_h = @min(g.maxTextureSize(), atlas_cap_h);
-        const atlas = try gpa.alloc(u8, atlas_w * max_h);
-        defer gpa.free(atlas);
+        // Straight from the kernel: zeroed already, only the rows used take memory, and all of it
+        // goes back afterwards. (The heap kept the freed 16 MB resident for as long as Tempo ran.)
+        const atlas = try std.posix.mmap(null, atlas_w * max_h, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        defer std.posix.munmap(atlas);
         const used_h = try t.bake(gpa, dp, atlas);
         g.uploadAtlas(atlas[0 .. atlas_w * used_h], atlas_w, used_h);
         log.info("text: atlas {d}x{d} for {d} styles (4x subpixel) + {d} vector icons, fonts by zui, in {d:.1} ms", .{ atlas_w, used_h, specs.values.len, icons.count, log.ms(start, log.now()) });
@@ -191,13 +186,12 @@ pub const Text = struct {
     }
 
     /// Rasterises every style and icon at `dp` into `atlas` (`atlas_w` wide, as many rows as
-    /// fit) and returns the rows used. What doesn't fit is left out and counted in `dropped`.
+    /// fit; all zero to start with) and returns the rows used. What doesn't fit is left out and counted in `dropped`.
     /// Needs no GPU, so the PC tests it.
     pub fn bake(t: *Text, gpa: std.mem.Allocator, dp: f32, atlas: []u8) !u32 {
         try t.load();
         t.dropped = 0;
         const atlas_max_h: u32 = @intCast(atlas.len / atlas_w);
-        @memset(atlas, 0);
 
         // One scratch for every glyph, as big as the biggest box (icons need at most 130 x 128).
         var side_w: usize = 130;
@@ -254,7 +248,7 @@ pub const Text = struct {
                     @memset(m, 0);
                     const lead = box.w / 4;
                     var r: Raster = .init(acc, box.w, box_h);
-                    r.fineness = gu.quad_tolerance;
+                    r.fineness = shaders.quad_tolerance;
                     r.scale = per_unit;
                     r.origin_x = @as(f32, @floatFromInt(lead)) + @as(f32, @floatFromInt(ph)) * 0.25;
                     r.origin_y = @floatFromInt(box.above);
@@ -581,6 +575,7 @@ fn bakeForTest(dp: f32) !*Text {
     t.* = .{};
     const atlas = try testing.allocator.alloc(u8, atlas_w * atlas_cap_h);
     defer testing.allocator.free(atlas);
+    @memset(atlas, 0);
     _ = try t.bake(testing.allocator, dp, atlas);
     return t;
 }
@@ -589,10 +584,12 @@ test "the atlas holds every glyph and icon at every screen density Android ships
     const gpa = testing.allocator;
     const atlas = try gpa.alloc(u8, atlas_w * atlas_cap_h);
     defer gpa.free(atlas);
+    @memset(atlas, 0);
     const t = try gpa.create(Text);
     defer gpa.destroy(t);
     for (test_dps) |dp| {
         t.* = .{};
+        @memset(atlas, 0);
         const h = try t.bake(gpa, dp, atlas);
         try testing.expect(h > 0 and h <= atlas_cap_h);
         try testing.expectEqual(@as(u32, 0), t.dropped);
@@ -606,6 +603,7 @@ test "a full atlas leaves glyphs out instead of all text" {
     const gpa = testing.allocator;
     const atlas = try gpa.alloc(u8, atlas_w * 600);
     defer gpa.free(atlas);
+    @memset(atlas, 0);
     const t = try gpa.create(Text);
     defer gpa.destroy(t);
     t.* = .{};
@@ -616,7 +614,7 @@ test "a full atlas leaves glyphs out instead of all text" {
     for (std.enums.values(Style)) |style| for (t.baked.get(style).glyphs) |phase| for (phase) |g| {
         try testing.expect(g.uv[3] <= 600 and g.uv[2] <= atlas_w);
     };
-    try testing.expect(t.baked.get(.wordmark).glyphs[0]['T' - 32].w > 0);
+    try testing.expect(t.baked.get(.title).glyphs[0]['T' - 32].w > 0);
 }
 
 /// Strings of the set only (zui measures other characters as themselves; Tempo as "?").

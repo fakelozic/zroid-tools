@@ -2,8 +2,8 @@
 //! `adb shell setprop debug.tempo.late 1`, then restart Tempo. Every miss is logged with what
 //! the frame before it did, and each animation ends with a count:
 //!
-//!   late: gap 16.70 ms | prev: callback +1.4, work 5.1 (build 0.4, upload 0.0, blur 1.2,
-//!         clear 0.6, backdrop 0.1, draws 0.2), swap 2.3, done +8.8 ms; cpu time 6.8 ms on cpu2
+//!   late: gap 16.70 ms | prev: callback +1.4, work 5.1 (build 0.4, upload 0.0,
+//!         draw 0.8), swap 2.3, done +8.8 ms; cpu time 6.8 ms on cpu2
 //!   animation: 122 frames, 1 late, 3 over budget (worst 7.2 ms)
 //!
 //! "Over budget" counts frames whose CPU work (callback start to the end of the swap) took longer
@@ -11,8 +11,8 @@
 //!
 //! `debug.tempo.late 2` also logs every frame's vsync and the time its animations were sampled at
 //! (`frame: <vsync ns> <sample ns>`), to check that animation time advances evenly, and each
-//! frame's work (`work: <ms, swap included> | <build> <upload> <blur> <clear> <backdrop> <draws> |
-//! swap <ms> | passes <n> | instances <n> | ready <ms> | cpu<n>`; scripts/budget.sh and bench.sh
+//! frame's work (`work: <ms, swap included> | <build> <upload> <draw> | swap <ms> |
+//! instances <n> | ready <ms> | cpu<n>`; scripts/budget.sh and bench.sh
 //! read these). "ready" is an earlier frame's time from the start of its work until the GPU had
 //! finished drawing it (EGL frame timestamps; 0 when none arrived).
 //!
@@ -41,13 +41,12 @@ pub const Pacing = struct {
     /// The previous frame, each time from its vsync or as a duration (ns).
     callback: u64 = 0,
     work: u64 = 0,
-    stages: [6]u64 = @splat(0),
+    stages: [3]u64 = @splat(0),
     swap: u64 = 0,
     done: u64 = 0,
     thread: u64 = 0,
     cpu: usize = 0,
-    /// Offscreen passes (blur source draws and Kawase steps) and instances, for the trace.
-    passes: u32 = 0,
+    /// How many shapes it drew, for the trace.
     instances: usize = 0,
     /// The newest ready time that arrived this frame (an earlier frame's: start of its work to
     /// its GPU work done, from EGL frame timestamps), or 0.
@@ -76,11 +75,14 @@ pub const Pacing = struct {
         if (gap * 2 <= 3 * period or gap > 100 * std.time.ns_per_ms) return;
         p.late += 1;
         const s = p.stages;
-        log.info("late: gap {d:.2} ms | prev: callback +{d:.1}, work {d:.1} (build {d:.1}, upload {d:.1}, blur {d:.1}, clear {d:.1}, backdrop {d:.1}, draws {d:.1}), swap {d:.1}, done +{d:.1} ms; cpu time {d:.1} ms on cpu{d}", .{
-            ms(gap),  ms(p.callback), ms(p.work), ms(s[0]),   ms(s[1]),     ms(s[2]),
-            ms(s[3]), ms(s[4]),       ms(s[5]),   ms(p.swap), ms(p.done), ms(p.thread),
-            p.cpu,
+        log.info("late: gap {d:.2} ms | prev: callback +{d:.1}, work {d:.1} (build {d:.1}, upload {d:.1}, draw {d:.1}), swap {d:.1}, done +{d:.1} ms; cpu time {d:.1} ms on cpu{d}", .{
+            ms(gap), ms(p.callback), ms(p.work), ms(s[0]), ms(s[1]), ms(s[2]), ms(p.swap), ms(p.done), ms(p.thread), p.cpu,
         });
+    }
+
+    /// A refresh was given up on purpose (queue.zig).
+    pub fn leftOut(p: *const Pacing) void {
+        if (p.on) log.info("queue: one refresh left out, pictures were waiting", .{});
     }
 
     /// The times a frame was made for: its vsync, and the time its animations show.
@@ -100,8 +102,8 @@ pub const Pacing = struct {
         p.worst = @max(p.worst, total);
         if (p.trace) {
             const st = p.stages;
-            log.info("work: {d:.2} | {d:.2} {d:.2} {d:.2} {d:.2} {d:.2} {d:.2} | swap {d:.2} | passes {d} | instances {d} | ready {d:.2} | cpu{d}", .{
-                ms(total), ms(st[0]), ms(st[1]), ms(st[2]), ms(st[3]), ms(st[4]), ms(st[5]), ms(p.swap), p.passes, p.instances, ms(p.ready), p.cpu,
+            log.info("work: {d:.2} | {d:.2} {d:.2} {d:.2} | swap {d:.2} | instances {d} | ready {d:.2} | cpu{d}", .{
+                ms(total), ms(st[0]), ms(st[1]), ms(st[2]), ms(p.swap), p.instances, ms(p.ready), p.cpu,
             });
         }
         if (more) return;

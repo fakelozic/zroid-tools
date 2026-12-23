@@ -6,28 +6,19 @@
 const std = @import("std");
 const Raster = @import("zui").draw.Raster;
 /// Curves drawn as finely as the text's (`Raster.fineness`; zui's default is 3).
-const fineness = @import("glass_upgrade.zig").quad_tolerance;
+const fineness = @import("shaders.zig").quad_tolerance;
 
 pub const Id = enum(u8) {
-    play,
-    pause,
-    reset,
-    skip,
     clock,
-    mini_clock,
     tasks,
     plus,
     close,
     chevron_right,
-    chevron_down,
-    arrow_right,
-    flag,
     trash,
     bell,
     grip,
     sun,
     moon,
-    frost,
     check,
 };
 
@@ -37,17 +28,13 @@ pub const count = std.enums.values(Id).len;
 /// (or a dedicated size bucket) so it always maps 1:1 to device pixels with zero rescaling blur.
 pub fn defaultDp(id: Id) f32 {
     return switch (id) {
-        .mini_clock => 13,
         .check => 14,
-        .play => 16,
-        .pause => 16,
-        .chevron_right, .chevron_down => 16,
-        .clock, .tasks, .arrow_right, .flag, .trash => 19,
-        .grip => 20,
+        .chevron_right => 16,
         .close => 18,
-        .skip, .reset => 22,
-        .sun, .moon, .frost => 22,
+        .trash => 20,
+        .grip => 20,
         .bell => 21,
+        .clock, .tasks, .sun, .moon => 22,
         .plus => 24,
     };
 }
@@ -59,38 +46,9 @@ pub fn rasterize(id: Id, size: usize, acc: []f32, mask: []f32) void {
     const s = @as(f32, @floatFromInt(size)) / 24.0;
     var ctx: Ctx = .{ .acc = acc, .mask = mask, .size = size, .s = s };
     switch (id) {
-        .play => {
-            // Optically shifted right (+1.15) so the triangle's visual centre of mass sits at (12, 12).
-            ctx.fillRoundedTri(.{ 7.2, 4.9 }, .{ 19.1, 12.0 }, .{ 7.2, 19.1 }, 1.6);
-        },
-        .pause => {
-            ctx.fillRoundedRect(6.5, 5.0, 3.8, 14.0, 1.4);
-            ctx.fillRoundedRect(13.7, 5.0, 3.8, 14.0, 1.4);
-        },
-        .reset => {
-            // Clean Lucide RotateCcw: 280° arc opening at top-left, crisp CCW chevron at tip.
-            ctx.strokeArc(12.2, 12.3, 7.5, -1.98, 2.78, 2.05);
-            // Tip sits at angle -1.98 rad (upper-left); tangent points CCW (down-left).
-            const tip_x: f32 = 12.2 + @sin(@as(f32, -1.98)) * 7.5;
-            const tip_y: f32 = 12.3 - @cos(@as(f32, -1.98)) * 7.5;
-            ctx.strokePolyline(&.{
-                .{ tip_x - 0.1, tip_y - 4.4 },
-                .{ tip_x - 0.1, tip_y + 0.3 },
-                .{ tip_x + 4.5, tip_y + 0.3 },
-            }, 2.05);
-        },
-        .skip => {
-            // Optically balanced play triangle + matched-height rounded bar.
-            ctx.fillRoundedTri(.{ 5.0, 5.4 }, .{ 14.5, 12.0 }, .{ 5.0, 18.6 }, 1.3);
-            ctx.fillRoundedRect(16.6, 5.6, 2.5, 12.8, 1.15);
-        },
         .clock => {
             ctx.strokeCircle(12.0, 12.0, 8.6, 1.95);
             ctx.strokePolyline(&.{ .{ 12.0, 7.2 }, .{ 12.0, 12.0 }, .{ 15.6, 13.8 } }, 1.95);
-        },
-        .mini_clock => {
-            ctx.strokeCircle(12.0, 12.0, 8.8, 2.2);
-            ctx.strokePolyline(&.{ .{ 12.0, 7.0 }, .{ 12.0, 12.0 }, .{ 15.8, 13.8 } }, 2.2);
         },
         .tasks => {
             // Lucide ListChecks-inspired balanced 3-row checklist.
@@ -111,23 +69,6 @@ pub fn rasterize(id: Id, size: usize, acc: []f32, mask: []f32) void {
         },
         .chevron_right => {
             ctx.strokePolyline(&.{ .{ 9.4, 6.0 }, .{ 15.4, 12.0 }, .{ 9.4, 18.0 } }, 2.15);
-        },
-        .chevron_down => {
-            ctx.strokePolyline(&.{ .{ 6.0, 9.4 }, .{ 12.0, 15.4 }, .{ 18.0, 9.4 } }, 2.15);
-        },
-        .arrow_right => {
-            ctx.strokeLine(5.0, 12.0, 18.4, 12.0, 2.0);
-            ctx.strokePolyline(&.{ .{ 13.0, 6.6 }, .{ 18.5, 12.0 }, .{ 13.0, 17.4 } }, 2.0);
-        },
-        .flag => {
-            ctx.strokeLine(6.2, 4.2, 6.2, 20.0, 1.95);
-            ctx.strokePolyline(&.{
-                .{ 6.2, 5.2 },
-                .{ 18.2, 5.2 },
-                .{ 15.8, 9.4 },
-                .{ 18.2, 13.6 },
-                .{ 6.2, 13.6 },
-            }, 1.9);
         },
         .trash => {
             // Lid + handle + tapered body + 2 clean inner ribs.
@@ -174,11 +115,6 @@ pub fn rasterize(id: Id, size: usize, acc: []f32, mask: []f32) void {
                 const d = @max(d_out, -d_in);
                 mask[y * size + x] = std.math.clamp(0.5 - d, 0, 1);
             };
-        },
-        .frost => {
-            // Crisp Apple/SF-style Frosted Glass emblem: main 4-point luminous sparkle + subtle mini accent.
-            ctx.fillSparkle(10.8, 12.4, 7.6, 2.0);
-            ctx.fillSparkle(17.8, 6.4, 3.6, 1.0);
         },
         .check => {
             ctx.strokePolyline(&.{ .{ 5.0, 12.6 }, .{ 9.8, 17.4 }, .{ 19.2, 7.2 } }, 2.65);
@@ -259,67 +195,6 @@ const Ctx = struct {
         }
     }
 
-    fn fillRoundedRect(c: *Ctx, x: f32, y: f32, w: f32, h: f32, rad_in: f32) void {
-        const rad = @min(rad_in, @min(w, h) * 0.5);
-        const k: f32 = 0.55228475 * rad;
-        const x0 = x;
-        const y0 = y;
-        const x1 = x + w;
-        const y1 = y + h;
-        var r = c.initRaster();
-        r.moveTo(x0 + rad, y0);
-        r.lineTo(x1 - rad, y0);
-        r.cubicTo(x1 - rad + k, y0, x1, y0 + rad - k, x1, y0 + rad);
-        r.lineTo(x1, y1 - rad);
-        r.cubicTo(x1, y1 - rad + k, x1 - rad + k, y1, x1 - rad, y1);
-        r.lineTo(x0 + rad, y1);
-        r.cubicTo(x0 + rad - k, y1, x0, y1 - rad + k, x0, y1 - rad);
-        r.lineTo(x0, y0 + rad);
-        r.cubicTo(x0, y0 + rad - k, x0 + rad - k, y0, x0 + rad, y0);
-        r.close();
-        c.commit(&r);
-    }
-
-    /// Exact Euclidean rounded triangle: inset vertices + union with rounded edges & corner discs.
-    fn fillRoundedTri(c: *Ctx, a: [2]f32, b: [2]f32, d: [2]f32, rad: f32) void {
-        // Compute exact signed distance to triangle (a, b, d) minus `rad` directly in pixel space!
-        const p0: [2]f32 = .{ a[0] * c.s, a[1] * c.s };
-        const p1: [2]f32 = .{ b[0] * c.s, b[1] * c.s };
-        const p2: [2]f32 = .{ d[0] * c.s, d[1] * c.s };
-        const rr = rad * c.s;
-        // Inset the 3 vertices slightly toward the incentre so the dilated shape fits the original box.
-        const e01 = dist(p0, p1);
-        const e12 = dist(p1, p2);
-        const e20 = dist(p2, p0);
-        const per = e01 + e12 + e20;
-        const ic: [2]f32 = .{
-            (e12 * p0[0] + e20 * p1[0] + e01 * p2[0]) / per,
-            (e12 * p0[1] + e20 * p1[1] + e01 * p2[1]) / per,
-        };
-        const area = @abs((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1])) * 0.5;
-        const inr = (2.0 * area) / @max(per, 1e-4);
-        const shrink = std.math.clamp(rr / @max(inr, 1e-4), 0, 0.85);
-        const q0 = mix2(p0, ic, shrink);
-        const q1 = mix2(p1, ic, shrink);
-        const q2 = mix2(p2, ic, shrink);
-        for (0..c.size) |y| for (0..c.size) |x| {
-            const p: [2]f32 = .{ @as(f32, @floatFromInt(x)) + 0.5, @as(f32, @floatFromInt(y)) + 0.5 };
-            const sd = sdTriangle(p, q0, q1, q2) - rr;
-            const cov = std.math.clamp(0.5 - sd, 0, 1);
-            c.mask[y * c.size + x] = @max(c.mask[y * c.size + x], cov);
-        };
-    }
-
-    fn fillSparkle(c: *Ctx, cx: f32, cy: f32, rad: f32, waist: f32) void {
-        var r = c.initRaster();
-        r.moveTo(cx, cy - rad);
-        r.quadTo(cx + waist * 0.45, cy - waist * 0.45, cx + rad, cy);
-        r.quadTo(cx + waist * 0.45, cy + waist * 0.45, cx, cy + rad);
-        r.quadTo(cx - waist * 0.45, cy + waist * 0.45, cx - rad, cy);
-        r.quadTo(cx - waist * 0.45, cy - waist * 0.45, cx, cy - rad);
-        r.close();
-        c.commit(&r);
-    }
 };
 
 fn addCircle(r: *Raster, cx: f32, cy: f32, rad: f32) void {
@@ -340,46 +215,6 @@ fn addCircleRev(r: *Raster, cx: f32, cy: f32, rad: f32) void {
     r.cubicTo(cx + k, cy + rad, cx + rad, cy + k, cx + rad, cy);
     r.cubicTo(cx + rad, cy - k, cx + k, cy - rad, cx, cy - rad);
     r.close();
-}
-
-fn dist(a: [2]f32, b: [2]f32) f32 {
-    const dx = a[0] - b[0];
-    const dy = a[1] - b[1];
-    return @sqrt(dx * dx + dy * dy);
-}
-
-fn mix2(a: [2]f32, b: [2]f32, t: f32) [2]f32 {
-    return .{ a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t };
-}
-
-fn dot2(a: [2]f32, b: [2]f32) f32 {
-    return a[0] * b[0] + a[1] * b[1];
-}
-
-fn sub2(a: [2]f32, b: [2]f32) [2]f32 {
-    return .{ a[0] - b[0], a[1] - b[1] };
-}
-
-fn sdTriangle(p: [2]f32, p0: [2]f32, p1: [2]f32, p2: [2]f32) f32 {
-    const e0 = sub2(p1, p0);
-    const e1 = sub2(p2, p1);
-    const e2 = sub2(p0, p2);
-    const v0 = sub2(p, p0);
-    const v1 = sub2(p, p1);
-    const v2 = sub2(p, p2);
-    const pq0 = sub2(v0, .{ e0[0] * std.math.clamp(dot2(v0, e0) / @max(dot2(e0, e0), 1e-6), 0, 1), e0[1] * std.math.clamp(dot2(v0, e0) / @max(dot2(e0, e0), 1e-6), 0, 1) });
-    const pq1 = sub2(v1, .{ e1[0] * std.math.clamp(dot2(v1, e1) / @max(dot2(e1, e1), 1e-6), 0, 1), e1[1] * std.math.clamp(dot2(v1, e1) / @max(dot2(e1, e1), 1e-6), 0, 1) });
-    const pq2 = sub2(v2, .{ e2[0] * std.math.clamp(dot2(v2, e2) / @max(dot2(e2, e2), 1e-6), 0, 1), e2[1] * std.math.clamp(dot2(v2, e2) / @max(dot2(e2, e2), 1e-6), 0, 1) });
-    const s: f32 = if (e0[0] * e2[1] - e0[1] * e2[0] >= 0) 1 else -1;
-    const d0x = dot2(pq0, pq0);
-    const d0y = s * (v0[0] * e0[1] - v0[1] * e0[0]);
-    const d1x = dot2(pq1, pq1);
-    const d1y = s * (v1[0] * e1[1] - v1[1] * e1[0]);
-    const d2x = dot2(pq2, pq2);
-    const d2y = s * (v2[0] * e2[1] - v2[1] * e2[0]);
-    const dx = @min(d0x, @min(d1x, d2x));
-    const dy = @min(d0y, @min(d1y, d2y));
-    return -@sqrt(dx) * (if (dy >= 0) @as(f32, 1) else -1);
 }
 
 test "every vector icon renders non-empty and optically balanced" {

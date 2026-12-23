@@ -4,17 +4,14 @@
 //!
 //! Interaction rules (interaction-intent):
 //! - Buttons act on release while still over them; sliding off cancels.
-//! - A tap on a reminder acts at once (it becomes the focus task); a double tap layers "high
-//!   priority" on top, so nothing ever waits out a double-tap window.
-//! - Press and hold a reminder: it presses in, then at 270 ms the card lifts out of a blurred,
-//!   dimmed backdrop and a menu blooms. Without lifting, slide onto an item (a detent each time
-//!   the highlight moves) and let go to choose it; slide away to choose nothing. A quick lift
-//!   leaves the menu open to tap.
+//! - Everything that can be done is a labelled button somewhere; gestures are only short cuts.
+//! - A tap on a task opens its menu. Press and hold (270 ms) opens it too, and without lifting
+//!   the finger can slide onto an item (a detent each time the highlight moves) and let go to
+//!   choose it; slide away to choose nothing. A quick lift leaves the menu open to tap.
 //! - Swipes commit past a threshold the finger can feel and back out when reversed.
-//! - Dragging a reminder by its grip reorders it live; near the list's ends the list scrolls,
+//! - Dragging a task by its grip reorders it live; near the list's ends the list scrolls,
 //!   faster the closer the finger is to the edge.
-//! - Destructive and clearing actions act at once and offer Undo; resetting the timer and
-//!   clearing completed reminders need a 600 ms hold instead of a confirm dialog.
+//! - Deleting, clearing, resetting and skipping act at once and offer Undo: nothing asks first.
 
 const std = @import("std");
 const c = @import("c");
@@ -26,7 +23,7 @@ const theme = @import("theme.zig");
 const Palette = theme.Palette;
 const gpu = @import("gpu.zig");
 const Batch = gpu.Batch;
-const gu = @import("glass_upgrade.zig");
+const shaders = @import("shaders.zig");
 const text_mod = @import("text.zig");
 const Text = text_mod.Text;
 const Style = text_mod.Style;
@@ -56,6 +53,7 @@ pub const Hit = enum(u8) {
     hold_hz,
     seg,
     dial,
+    preset,
     reset,
     primary,
     skip,
@@ -68,7 +66,6 @@ pub const Hit = enum(u8) {
     clear_done,
     row,
     check,
-    play,
     grip,
     toast,
     undo,
@@ -81,7 +78,6 @@ pub const Hit = enum(u8) {
     sheet,
     sheet_close,
     field,
-    quick_fill,
     due_chip,
     prio_chip,
     tag_chip,
@@ -111,7 +107,7 @@ const Gesture = struct {
     last_y: f32 = 0,
     t0: u64 = 0,
     hit: HitRec = .{},
-    kind: enum { pending, scroll, swipe, dial, reorder, hold, menu, dead } = .pending,
+    kind: enum { pending, scroll, swipe, dial, reorder, menu, dead } = .pending,
     /// The finger stopped a moving list: not a tap.
     caught: bool = false,
     /// The finger stopped the list (fast or not); it is let go on lift unless the touch scrolled.
@@ -165,7 +161,8 @@ const Banner = struct {
     t: Anim = .init(0, .{ .duration = 0.5, .bounce = 0.2 }, 0.001),
 };
 
-const menu_items = [_][]const u8{ "Focus now", "Snooze 15 min", "Move to tomorrow", "Cycle priority", "Delete reminder" };
+const menu_items = [_][]const u8{ "Start focus", "Edit", "Remind me in 15 min", "Move to tomorrow", "Priority", "Delete" };
+const menu_priority = 4;
 
 const Menu = struct {
     open: bool = false,
@@ -195,19 +192,20 @@ const Drag = struct {
     sec: Section,
 };
 
-const Holding = struct {
-    id: Hit,
-    t0: u64,
-    rose: bool = false,
-    done: bool = false,
-};
-
-const due_chips = [_][]const u8{ "+1m", "+15m", "+1h", "Tomorrow", "Anytime" };
-const quick_fills = [_][]const u8{ "Drink water", "Review PRs", "Walk outside", "Email team" };
+const due_names = [_][]const u8{ "Never", "15 min", "1 hour", "Tomorrow" };
+/// Editing a task whose reminder is already set: none of `due_names`, leave it as it is.
+const due_keep: u8 = 255;
 const prio_names = [_][]const u8{ "None", "Low", "Medium", "High" };
 const tag_names = [_][]const u8{ "Inbox", "Work", "Personal" };
 const filter_names = [_][]const u8{ "All", "Inbox", "Work", "Personal" };
-const section_names = [_][]const u8{ "TODAY", "UPCOMING", "COMPLETED" };
+const section_names = [_][]const u8{ "Today", "Upcoming", "Done" };
+/// The lengths offered under the ring, minutes, by kind of session. The ring sets any other.
+const presets = [2][4]u8{ .{ 15, 25, 45, 60 }, .{ 5, 10, 15, 30 } };
+
+/// Sizes used in more than one place, dp.
+const margin = 20;
+const fab_size = 56;
+const menu_item_h = 52;
 
 /// What the app should do on the UI's behalf after a touch or frame.
 pub const Effects = struct {
@@ -243,8 +241,9 @@ pub const Ui = struct {
     wall: i64 = 0,
 
     theme_t: Anim = .init(0, .{ .duration = 0.6, .bounce = 0 }, 0.001),
-    mode_w: [3]Anim = .{ .init(1, .{ .duration = 0.45 }, 0.001), .init(0, .{ .duration = 0.45 }, 0.001), .init(0, .{ .duration = 0.45 }, 0.001) },
-    seg_x: Anim = .init(0, .{ .duration = 0.4, .bounce = 0.22 }, 0.001),
+    /// 0 on Focus, 1 on Break.
+    mode_t: Anim = .init(0, .{ .duration = 0.45 }, 0.001),
+    seg_x: Anim = .init(0, .{ .duration = 0.36, .bounce = 0 }, 0.001),
     sweep: Anim = .init(25.0 / 60.0, .{ .duration = 0.45, .bounce = 0.12 }, 0.0002),
     handle: Anim = .init(0, .{ .duration = 0.3, .bounce = 0.35 }, 0.001),
     pulse: Anim = .init(0, .{ .duration = 0.6, .bounce = 0.45 }, 0.001),
@@ -253,9 +252,7 @@ pub const Ui = struct {
     run_t: Anim = .init(0, .{ .duration = 0.4, .bounce = 0 }, 0.001),
     tab_t: Anim = .init(0, .{ .duration = 0.46, .bounce = 0.14 }, 0.001),
     fab_t: Anim = .init(0, .{ .duration = 0.42, .bounce = 0.3 }, 0.001),
-    filter_x: Anim = .init(0, .{ .duration = 0.36, .bounce = 0.18 }, 0.2),
-    filter_w: Anim = .init(0, .{ .duration = 0.36, .bounce = 0.18 }, 0.2),
-    filter_placed: bool = false,
+    filter_x: Anim = .init(0, .{ .duration = 0.36, .bounce = 0.14 }, 0.001),
     sec_top: [3]Anim = @splat(.init(0, .{ .duration = 0.44, .bounce = 0.1 }, 0.4)),
     sec_h: [3]Anim = @splat(.init(0, .{ .duration = 0.44, .bounce = 0.1 }, 0.4)),
     sec_vis: [3]Anim = @splat(.init(0, .{ .duration = 0.36, .bounce = 0 }, 0.002)),
@@ -264,18 +261,17 @@ pub const Ui = struct {
     chev: Anim = .init(1, .{ .duration = 0.32, .bounce = 0.2 }, 0.002),
     press: Anim = .init(0, .{ .duration = 0.18, .bounce = 0 }, 0.002),
     press_key: HitRec = .{},
-    hold_fill: [2]Anim = @splat(.init(0, .{ .duration = 0.3, .bounce = 0 }, 0.002)),
     ghost: Ghost = .{},
     toast: Toast = .{},
     banner: Banner = .{},
     menu: Menu = .{},
     scroll: [2]motion.Scroller = .{ .{}, .{} },
     vel: motion.Velocity = .{},
-    taps: intent.Taps = .{},
-    holding: ?Holding = null,
     drag: ?Drag = null,
     last_build: u64 = 0,
 
+    /// `debug.tempo.perf 1`: the frame timer's chip in the header, and its panel.
+    dev: bool = false,
     hold_hz: bool = false,
     /// The perf chip's reading, latched four times a second (see `header`).
     chip_us: f32 = 0,
@@ -289,7 +285,9 @@ pub const Ui = struct {
     field: [state_mod.title_cap]u8 = undefined,
     field_len: usize = 0,
     caret_t0: u64 = 0,
-    due_pick: u8 = 4,
+    /// The task being edited (its slot); null: a new one.
+    editing: ?u8 = null,
+    due_pick: u8 = 0,
     prio_pick: Priority = .none,
     tag_pick: Tag = .inbox,
 
@@ -306,12 +304,10 @@ pub const Ui = struct {
     gesture: ?Gesture = null,
     fx: Effects = .{},
 
-    /// This frame's colours and theme blend: tt 0..2, dk 0..1 (paper to carbon), fk 0..1 (to glass).
+    /// This frame's colours, and how dark they are (0 light, 1 dark).
     pal: Palette = theme.light,
     accent: Color = .{ 0, 0, 0, 1 },
-    tt: f32 = 0,
     dk: f32 = 0,
-    fk: f32 = 0,
     fade: [4]f32 = .{ 0, 0, 0, 0 },
     /// The current tab layer's sideways offset and opacity.
     base_dx: f32 = 0,
@@ -321,16 +317,18 @@ pub const Ui = struct {
 
     pub fn init(st: State) Ui {
         var u: Ui = .{ .st = st };
-        if (u.st.dark > 2) u.st.dark = 0;
+        // 2 was a third look, frosted glass on black: dark now.
+        if (u.st.dark > 1) u.st.dark = 1;
         if (u.st.task_count > max_tasks) u.st.task_count = 0;
         u.st.fixCurrent();
         const m = @backingInt(st.mode);
-        for (&u.mode_w, 0..) |*a, i| a.set(if (i == m) 1 else 0);
+        u.mode_t.set(@floatFromInt(m));
         u.seg_x.set(@floatFromInt(m));
         u.theme_t.set(@floatFromInt(u.st.dark));
         u.tab_t.set(@floatFromInt(@backingInt(st.tab)));
         u.fab_t.set(@floatFromInt(@backingInt(st.tab)));
         u.chev.set(@floatFromInt(st.completed_open));
+        u.filter_x.set(@floatFromInt(@min(st.filter_tag, 3)));
         for (0..u.st.task_count) |i| {
             const f = &u.rows[u.ids[i]];
             f.done_t.set(@floatFromInt(u.st.tasks[i].done));
@@ -338,6 +336,11 @@ pub const Ui = struct {
         }
         u.run_t.set(if (st.run == .running) 1 else 0);
         return u;
+    }
+
+    /// The theme is still visibly fading from one to the other (as of the last frame).
+    pub fn themeFading(u: *const Ui) bool {
+        return @abs(u.dk - @as(f32, @floatFromInt(@min(u.st.dark, 1)))) > 0.04;
     }
 
     pub fn resize(u: *Ui, w: f32, h: f32, dp: f32, top: f32, bottom: f32) void {
@@ -453,7 +456,7 @@ pub const Ui = struct {
 
     fn syncMode(u: *Ui, now: u64) void {
         const mi = @backingInt(u.st.mode);
-        for (&u.mode_w, 0..) |*a, i| a.to(if (i == mi) 1 else 0, now);
+        u.mode_t.to(@floatFromInt(mi), now);
         u.seg_x.to(@floatFromInt(mi), now);
         u.run_t.to(if (u.st.run == .running) 1 else 0, now);
     }
@@ -473,16 +476,16 @@ pub const Ui = struct {
         u.fx.save = true;
     }
 
-    fn cycleTheme(u: *Ui, now: u64) void {
-        u.st.dark = (u.st.dark + 1) % 3;
+    fn switchTheme(u: *Ui, now: u64) void {
+        u.st.dark ^= 1;
         u.theme_t.to(@floatFromInt(u.st.dark), now);
         u.feel(.tick);
         u.fx.save = true;
     }
 
-    fn activate(u: *Ui, h: HitRec, x: f32, y: f32, now: u64, wall: i64) void {
+    fn activate(u: *Ui, h: HitRec, now: u64, wall: i64) void {
         switch (h.id) {
-            .theme => u.cycleTheme(now),
+            .theme => u.switchTheme(now),
             .perf => {
                 u.perf_open = !u.perf_open;
                 u.panel.to(if (u.perf_open) 1 else 0, now);
@@ -518,23 +521,38 @@ pub const Ui = struct {
                 u.st.finish(false);
                 u.syncMode(now);
                 u.feel(.tick);
-                u.say(now, true, "Skipped {s} \u{2192} {s}", .{ shortName(from), shortName(u.st.mode) });
+                u.say(now, true, "Skipped the {s}", .{shortName(from)});
                 u.fx.save = true;
             },
-            .dial => {
-                // Double tap on the idle dial's face: five more minutes.
+            .preset => {
                 if (u.st.run != .idle) return;
-                const dx = x - u.dial_geo[0];
-                const dy = y - u.dial_geo[1];
-                if (dx * dx + dy * dy > (u.dial_geo[2] * 0.5) * (u.dial_geo[2] * 0.5)) return;
-                if (u.taps.tap(1, now, x, y, u.d(40))) {
-                    const mi = @backingInt(u.st.mode);
-                    u.st.minutes[mi] = @min(u.st.minutes[mi] + 5, 60);
-                    u.pulse.set(0);
-                    u.pulse.toWith(0, 0, 4, now);
-                    u.feel(.tick);
-                    u.fx.save = true;
+                const mi = @backingInt(u.st.mode);
+                u.st.minutes[mi] = presets[mi][h.idx];
+                u.feel(.detent);
+                u.fx.save = true;
+            },
+            .reset => {
+                u.snapshot();
+                u.st.reset();
+                u.syncMode(now);
+                u.feel(.tick);
+                u.say(now, true, "Timer reset", .{});
+                u.fx.save = true;
+            },
+            .clear_done => {
+                u.snapshot();
+                var n: usize = 0;
+                var i: usize = 0;
+                while (i < u.st.task_count) {
+                    if (u.st.tasks[i].done == 1) {
+                        u.listRemove(i);
+                        n += 1;
+                    } else i += 1;
                 }
+                u.syncRows(now);
+                u.feel(.confirm);
+                u.say(now, true, "Cleared {d} done", .{n});
+                u.fx.save = true;
             },
             .now_card => u.setTab(.tasks, now),
             .nav_focus => {
@@ -545,7 +563,7 @@ pub const Ui = struct {
                 u.feel(.detent);
                 u.setTab(.tasks, now);
             },
-            .fab => u.openSheet(now),
+            .fab => u.openSheet(null, now),
             .filter => {
                 if (u.st.filter_tag == h.idx) return;
                 u.st.filter_tag = h.idx;
@@ -558,35 +576,8 @@ pub const Ui = struct {
                 u.feel(.detent);
                 u.fx.save = true;
             },
-            .row => {
-                const i: usize = h.idx;
-                if (i >= u.st.task_count) return;
-                const slot = u.ids[i];
-                // The tap acts now; a second one within 280 ms layers high priority on top.
-                if (u.taps.tap(1000 + @as(u32, slot), now, x, y, u.d(24))) {
-                    const tk = &u.st.tasks[i];
-                    tk.priority = if (tk.priority == .high) .none else .high;
-                    u.feel(.rise);
-                    var short: [40]u8 = undefined;
-                    if (tk.priority == .high)
-                        u.say(now, false, "High priority \u{00B7} {s}", .{clip(&short, tk.name(), 24)})
-                    else
-                        u.say(now, false, "Priority cleared", .{});
-                    u.fx.save = true;
-                } else if (u.st.current != @as(i8, @intCast(i))) {
-                    u.setCurrent(i, now);
-                    u.feel(.detent);
-                }
-            },
+            .row => if (h.idx < u.st.task_count) u.openMenu(u.ids[h.idx], false, now),
             .check => u.toggleDone(h.idx, now, false),
-            .play => {
-                const i: usize = h.idx;
-                if (i >= u.st.task_count or u.st.tasks[i].done == 1) return;
-                u.setCurrent(i, now);
-                if (u.st.run == .idle and u.st.mode != .focus) u.setMode(.focus, now);
-                u.feel(.click);
-                u.setTab(.focus, now);
-            },
             .undo => u.restore(now),
             .toast => {},
             .banner => {
@@ -603,7 +594,7 @@ pub const Ui = struct {
                 if (u.indexOfSlot(u.banner.slot)) |i| {
                     u.snapshot();
                     u.st.snoozeTask(i, wall + 15 * 60_000);
-                    u.say(now, true, "Snoozed for 15 minutes", .{});
+                    u.say(now, true, "Reminder in 15 minutes", .{});
                     u.fx.save = true;
                 }
                 u.feel(.click);
@@ -611,13 +602,6 @@ pub const Ui = struct {
             },
             .sheet_scrim, .sheet_close => u.closeSheet(now),
             .field => u.fx.ime = true,
-            .quick_fill => {
-                const s = quick_fills[h.idx];
-                @memcpy(u.field[0..s.len], s);
-                u.field_len = s.len;
-                u.caret_t0 = now;
-                u.feel(.detent);
-            },
             .due_chip => {
                 u.due_pick = h.idx;
                 u.feel(.detent);
@@ -693,13 +677,23 @@ pub const Ui = struct {
         u.fx.save = true;
     }
 
-    fn openSheet(u: *Ui, now: u64) void {
+    fn openSheet(u: *Ui, edit: ?u8, now: u64) void {
         u.sheet_open = true;
         u.sheet_t.to(1, now);
+        u.editing = null;
         u.field_len = 0;
-        u.due_pick = 4;
+        u.due_pick = 0;
         u.prio_pick = .none;
         u.tag_pick = if (u.st.filter_tag > 0) @fromBackingInt(@intCast(u.st.filter_tag - 1)) else .inbox;
+        if (edit) |slot| if (u.indexOfSlot(slot)) |i| {
+            const tk = &u.st.tasks[i];
+            u.editing = slot;
+            u.field_len = tk.name().len;
+            @memcpy(u.field[0..u.field_len], tk.name());
+            u.due_pick = if (tk.due_ms == 0) 0 else due_keep;
+            u.prio_pick = tk.priority;
+            u.tag_pick = tk.tag;
+        };
         u.caret_t0 = now;
         u.fx.ime = true;
         u.feel(.tick);
@@ -719,23 +713,31 @@ pub const Ui = struct {
             return;
         }
         const due: i64 = switch (u.due_pick) {
-            0 => wall + 60_000,
             1 => wall + 15 * 60_000,
             2 => wall + 60 * 60_000,
             3 => intent.atLocal(wall, u.tz, 1, 9 * 60),
             else => 0,
         };
-        if (!u.listAdd(title, u.prio_pick, u.tag_pick, due)) {
-            u.say(now, false, "The list is full \u{00B7} clear some first", .{});
+        var short: [40]u8 = undefined;
+        if (u.editing) |slot| {
+            if (u.indexOfSlot(slot)) |i| {
+                const tk = &u.st.tasks[i];
+                tk.rename(title);
+                tk.priority = u.prio_pick;
+                tk.tag = u.tag_pick;
+                if (u.due_pick != due_keep) u.st.snoozeTask(i, due);
+            }
+        } else if (u.listAdd(title, u.prio_pick, u.tag_pick, due)) {
+            u.scroll[1].pos = 0;
+            u.scroll[1].mode = .idle;
+            u.say(now, false, "Added \u{201C}{s}\u{201D}", .{clip(&short, title, 24)});
+        } else {
+            u.say(now, false, "The list is full. Clear some tasks first.", .{});
             u.feel(.tick);
             return;
         }
         u.syncRows(now);
         if (u.st.filter_tag != 0 and u.st.filter_tag != @backingInt(u.tag_pick) + 1) u.st.filter_tag = 0;
-        u.scroll[1].pos = 0;
-        u.scroll[1].mode = .idle;
-        var short: [40]u8 = undefined;
-        u.say(now, false, "Added \u{201C}{s}\u{201D}", .{clip(&short, title, 24)});
         u.feel(.confirm);
         u.fx.save = true;
         u.closeSheet(now);
@@ -755,18 +757,18 @@ pub const Ui = struct {
         u.banner.t.to(0, now);
     }
 
-    fn openMenu(u: *Ui, slot: u8, now: u64) void {
+    fn openMenu(u: *Ui, slot: u8, held: bool, now: u64) void {
         const r = u.row_rect[slot];
-        u.menu = .{ .open = true, .slot = slot, .drag = true, .anchor = r };
+        // `held`: from a press and hold, so the finger can slide onto an item and let go.
+        u.menu = .{ .open = true, .slot = slot, .drag = held, .anchor = r };
         u.menu.t.set(0);
         u.menu.t.to(1, now);
-        const mh = u.menuHeight();
-        const place = intent.placeMenu(r[1], r[1] + r[3], mh, u.d(10), u.top + u.d(12), u.h - u.bottom - u.d(12));
-        u.menu.y = place.y;
+        const place = intent.placeMenu(r[1], r[1] + r[3], u.menuHeight(), u.d(10), u.top + u.d(12), u.h - u.bottom - u.d(12));
+        u.menu.y = @round(place.y);
         u.menu.below = place.below;
-        u.menu.x = r[0] + u.d(4);
+        u.menu.x = @round(r[0] + r[2] - u.menuWidth());
         u.press.to(0, now);
-        u.feel(.pop);
+        u.feel(if (held) .pop else .detent);
     }
 
     fn closeMenu(u: *Ui, now: u64) void {
@@ -777,19 +779,19 @@ pub const Ui = struct {
     }
 
     fn menuHeight(u: *const Ui) f32 {
-        return u.d(52) * menu_items.len + u.d(12);
+        return u.d(menu_item_h * menu_items.len + 12);
     }
 
     fn menuWidth(u: *const Ui) f32 {
-        return @min(u.d(252), u.w - u.d(48));
+        return @round(@min(u.d(264), u.w - u.d(48)));
     }
 
     fn menuItemAt(u: *const Ui, x: f32, y: f32) ?u8 {
         const mw = u.menuWidth();
         if (x < u.menu.x or x > u.menu.x + mw) return null;
         const rel = y - u.menu.y - u.d(6);
-        if (rel < 0 or rel >= u.d(52) * menu_items.len) return null;
-        return @intFromFloat(@floor(rel / u.d(52)));
+        if (rel < 0 or rel >= u.d(menu_item_h) * menu_items.len) return null;
+        return @intFromFloat(@floor(rel / u.d(menu_item_h)));
     }
 
     fn menuTrack(u: *Ui, x: f32, y: f32, now: u64) void {
@@ -809,9 +811,8 @@ pub const Ui = struct {
         u.feel(.click);
         const i = u.indexOfSlot(u.menu.slot) orelse return;
         const tk = &u.st.tasks[i];
-        var short: [40]u8 = undefined;
         switch (k) {
-            0 => {
+            0 => if (tk.done == 1) u.toggleDone(i, now, false) else {
                 u.setCurrent(i, now);
                 if (u.st.run == .idle) {
                     if (u.st.mode != .focus) u.setMode(.focus, now);
@@ -819,24 +820,24 @@ pub const Ui = struct {
                     u.syncMode(now);
                 }
                 u.setTab(.focus, now);
-                u.say(now, false, "Focusing on \u{201C}{s}\u{201D}", .{clip(&short, tk.name(), 22)});
             },
-            1 => {
+            1 => u.openSheet(u.menu.slot, now),
+            2 => {
                 u.snapshot();
                 u.st.snoozeTask(i, wall + 15 * 60_000);
-                u.say(now, true, "Snoozed for 15 minutes", .{});
+                u.say(now, true, "Reminder in 15 minutes", .{});
             },
-            2 => {
+            3 => {
                 u.snapshot();
                 const minute: i64 = if (tk.due_ms > 0) @divFloor(@mod(tk.due_ms + u.tz, intent.day_ms), 60_000) else 9 * 60;
                 u.st.snoozeTask(i, intent.atLocal(wall, u.tz, 1, minute));
                 u.say(now, true, "Moved to tomorrow", .{});
             },
-            3 => {
+            menu_priority => {
                 const p = u.st.cyclePriority(i);
-                u.say(now, false, "Priority \u{00B7} {s}", .{prio_names[@backingInt(p)]});
+                u.say(now, false, "Priority: {s}", .{prio_names[@backingInt(p)]});
             },
-            4 => u.removeRow(i, now, 0),
+            5 => u.removeRow(i, now, 0),
             else => {},
         }
         u.fx.save = true;
@@ -922,8 +923,8 @@ pub const Ui = struct {
             u.feel(.confirm);
             u.fx.save = true;
             if (was == .focus) {
-                u.say(now, false, "Focus done \u{00B7} {d} today. Take {d} min.", .{ u.st.sessions, u.st.minutes[@backingInt(u.st.mode)] });
-            } else u.say(now, false, "Break over \u{00B7} ready when you are", .{});
+                u.say(now, false, "Focus done. Take {d} min.", .{u.st.minutes[@backingInt(u.st.mode)]});
+            } else u.say(now, false, "Break over. Ready when you are.", .{});
         }
 
         if (u.st.nextDueTask(wall)) |i| {
@@ -935,61 +936,9 @@ pub const Ui = struct {
         if (u.gesture) |*g| {
             if (g.kind == .pending and g.hit.id == .row and !g.caught and now >= g.t0 + intent.long_press_ns) {
                 g.kind = .menu;
-                u.openMenu(g.slot, now);
+                u.openMenu(g.slot, true, now);
             }
-            if (g.kind == .hold) if (u.holding) |*hd| {
-                const el = now -| hd.t0;
-                if (!hd.rose and el >= intent.hold_ns / 2) {
-                    hd.rose = true;
-                    u.feel(.rise);
-                }
-                if (!hd.done and el >= intent.hold_ns) {
-                    hd.done = true;
-                    u.commitHold(hd.id, now);
-                }
-            };
         }
-    }
-
-    fn commitHold(u: *Ui, id: Hit, now: u64) void {
-        const k: usize = if (id == .reset) 0 else 1;
-        u.hold_fill[k].set(1);
-        u.hold_fill[k].to(0, now + 0 * ms);
-        u.feel(.confirm);
-        switch (id) {
-            .reset => {
-                u.snapshot();
-                u.st.reset();
-                u.syncMode(now);
-                u.say(now, true, "Timer reset", .{});
-            },
-            .clear_done => {
-                u.snapshot();
-                var n: usize = 0;
-                var i: usize = 0;
-                while (i < u.st.task_count) {
-                    if (u.st.tasks[i].done == 1) {
-                        u.listRemove(i);
-                        n += 1;
-                    } else i += 1;
-                }
-                u.syncRows(now);
-                u.say(now, true, "Cleared {d} completed", .{n});
-            },
-            else => {},
-        }
-        u.fx.save = true;
-    }
-
-    fn cancelHold(u: *Ui, now: u64, hint: bool) void {
-        const hd = u.holding orelse return;
-        u.holding = null;
-        if (hd.done) return;
-        const k: usize = if (hd.id == .reset) 0 else 1;
-        const p = holdEase(@as(f32, @floatFromInt(now -| hd.t0)) / @as(f32, @floatFromInt(intent.hold_ns)));
-        u.hold_fill[k].set(p);
-        u.hold_fill[k].to(0, now);
-        if (hint) u.sayFor(now, false, 1600, "{s}", .{if (hd.id == .reset) "Hold to reset" else "Hold to clear completed"});
     }
 
     /// When the screen must change next without any touch.
@@ -1093,7 +1042,7 @@ pub const Ui = struct {
                 const cy = u.dial_geo[1];
                 const dist = @sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy));
                 const radius = u.dial_geo[2];
-                if (dist > radius * 0.5 and dist < radius + u.d(10)) {
+                if (dist > radius - u.d(44) and dist < radius + u.d(10)) {
                     g.kind = .dial;
                     g.last_minute = u.st.minutes[@backingInt(u.st.mode)];
                     u.dragging_dial = true;
@@ -1101,11 +1050,7 @@ pub const Ui = struct {
                     u.dialTo(&g, x, y, cx, cy, now);
                 }
             },
-            .reset, .clear_done => {
-                g.kind = .hold;
-                u.holding = .{ .id = g.hit.id, .t0 = now };
-            },
-            .row, .check, .play, .grip => {
+            .row, .check, .grip => {
                 if (g.hit.idx < u.st.task_count) g.slot = u.ids[g.hit.idx];
                 if (g.hit.id == .grip and !g.caught) {
                     g.kind = .reorder;
@@ -1151,7 +1096,7 @@ pub const Ui = struct {
         switch (g.kind) {
             .pending => if (dx * dx + dy * dy > slop * slop) {
                 u.press.to(0, now);
-                const rowish = g.hit.id == .row or g.hit.id == .check or g.hit.id == .play;
+                const rowish = g.hit.id == .row or g.hit.id == .check;
                 if (rowish and @abs(dx) > @abs(dy) * 1.2) {
                     g.kind = .swipe;
                 } else if (floats(g.hit)) {
@@ -1181,11 +1126,6 @@ pub const Ui = struct {
             .reorder => if (u.drag) |*dr| {
                 dr.y = y;
             },
-            .hold => if (!g.hit.contains(x, y, u.d(16))) {
-                g.kind = .dead;
-                u.press.to(0, now);
-                u.cancelHold(now, true);
-            },
             .menu => {
                 if (dx * dx + dy * dy > slop * slop) u.menu.moved = true;
                 u.menuTrack(x, y, now);
@@ -1203,7 +1143,7 @@ pub const Ui = struct {
         if (g.held and g.kind != .scroll) u.scroll[tab].release(0, now);
         switch (g.kind) {
             .pending => {
-                if (g.hit.contains(x, y, u.d(12)) and !g.caught) u.activate(g.hit, x, y, now, wall);
+                if (g.hit.contains(x, y, u.d(12)) and !g.caught) u.activate(g.hit, now, wall);
             },
             .scroll => u.scroll[tab].release(u.vel.get(now), now),
             .swipe => {
@@ -1224,7 +1164,6 @@ pub const Ui = struct {
                 u.fx.save = true;
             },
             .reorder => u.endDrag(now, false),
-            .hold => u.cancelHold(now, true),
             .menu => {
                 u.menu.drag = false;
                 if (u.menu.item) |k| {
@@ -1266,7 +1205,6 @@ pub const Ui = struct {
                     u.handle.to(0, now);
                 },
                 .reorder => u.endDrag(now, true),
-                .hold => u.cancelHold(now, false),
                 .menu => {
                     u.menu.drag = false;
                     u.menu.item = null;
@@ -1312,89 +1250,48 @@ pub const Ui = struct {
         b.box(.{ cx - r, cy - r, r * 2, r * 2 }, @splat(r), clear, k, w, false);
     }
 
-    /// A card: an opaque surface, which turns into smoked frosted glass as the Frosted theme comes in.
-    fn card(u: *const Ui, b: *Batch, r: [4]f32, radii: [4]f32, base: Color) void {
-        if (u.fk > 0.002) {
-            const g = gu.glassAt(u.tt);
-            const tint = color.mix(base, g.surface, u.fk);
-            b.glass(r, radii, tint, color.alpha(g.rim, u.fk), u.d(g.rim_dp), true);
-        } else b.box(r, radii, base, clear, 0, true);
+    /// The thinnest edge that still reads: whole pixels, so it is sharp.
+    fn hair(u: *const Ui) f32 {
+        return @max(1, @round(u.d(0.6)));
     }
 
-    /// A floating pane over the content: always velvety chrome glass, in every theme.
-    fn pane(u: *const Ui, b: *Batch, r: [4]f32, radius: f32) void {
-        const g = gu.glassAt(u.tt);
-        b.glassChrome(r, @splat(radius), g.chrome, g.rim, u.d(g.rim_dp), true);
+    /// A card on the page: a step up in tone and a thin edge.
+    fn surface(u: *const Ui, b: *Batch, r: [4]f32, radius: f32) void {
+        b.box(crisp(r), @splat(radius), u.pal.surface, u.pal.faint, u.hair(), true);
     }
 
-    fn checkMark(b: *Batch, cx: f32, cy: f32, s: f32, k: Color) void {
-        b.line(cx - 4.6 * s, cy + 0.2 * s, cx - 1.4 * s, cy + 3.6 * s, 2.3 * s, k);
-        b.line(cx - 1.4 * s, cy + 3.6 * s, cx + 5.0 * s, cy - 3.8 * s, 2.3 * s, k);
+    /// A pane over everything: a stronger edge, and in the light a shadow (black can't show one).
+    fn float(u: *const Ui, b: *Batch, r: [4]f32, radius: f32) void {
+        const q = crisp(r);
+        if (u.dk < 0.99) b.shadowUnder(.{ q[0] + u.d(6), q[1] + u.d(10), q[2] - u.d(12), q[3] }, radius, u.d(14), color.alpha(u.pal.shadow, 0.22 * (1 - u.dk)), q, radius);
+        b.box(q, @splat(radius), u.pal.raised, u.pal.outline, u.hair(), true);
     }
 
-    fn playIcon(u: *const Ui, b: *Batch, cx: f32, cy: f32, s: f32, k: Color) void {
-        b.triangle(.{ cx - u.d(4.2) * s, cy - u.d(5.5) * s, u.d(10) * s, u.d(11) * s }, u.d(0.75) * s, k);
+    /// A button with words on it; `on`: the one chosen of its row.
+    fn option(u: *Ui, b: *Batch, t: *const Text, r: [4]f32, label: []const u8, on: bool, id: Hit, idx: u8, now: u64) void {
+        const pal = &u.pal;
+        const q = crisp(r);
+        const dx = b.dx;
+        b.scaleAbout(u.pressScale(id, idx, now, 0.04), q[0] + q[2] / 2, q[1] + q[3] / 2);
+        b.box(q, @splat(u.d(13)), if (on) pal.inverse else pal.sunken, if (on) clear else pal.faint, if (on) 0 else u.hair(), true);
+        t.drawCentered(b, .label, q[0] + q[2] / 2, t.baselineFor(.label, q[1] + q[3] / 2), if (on) pal.inverse_ink else pal.ink, label);
+        b.resetTransform();
+        b.dx = dx;
+        // Neighbours are 8 dp apart: each takes half the gap.
+        u.addHit(.{ q[0] - u.d(4), q[1] - u.d(2), q[2] + u.d(8), q[3] + u.d(4) }, id, idx);
     }
 
     fn prioColor(u: *const Ui, p: Priority) Color {
         return switch (p) {
             .high => u.pal.accent[0],
             .medium => u.pal.amber,
-            .low => u.pal.accent[2],
+            .low => u.pal.blue,
             .none => u.pal.muted,
         };
     }
 
-    fn tagColor(u: *const Ui, tag: Tag) Color {
-        return switch (tag) {
-            .inbox => color.mix(u.pal.muted, u.pal.ink, 0.15),
-            .work => u.pal.accent[2],
-            .personal => u.pal.accent[1],
-        };
-    }
-
-    fn modeWeights(u: *const Ui, now: u64) [3]f32 {
-        var w: [3]f32 = undefined;
-        var total: f32 = 0;
-        for (0..3) |i| {
-            w[i] = std.math.clamp(u.mode_w[i].get(now), 0, 1);
-            total += w[i];
-        }
-        if (total < 1e-3) return .{ 1, 0, 0 };
-        for (&w) |*v| v.* /= total;
-        return w;
-    }
-
     fn mixAccent(u: *Ui, pal: *const Palette, now: u64) Color {
-        var lab: [3]f32 = .{ 0, 0, 0 };
-        var total: f32 = 0;
-        for (0..3) |i| {
-            const wgt = std.math.clamp(u.mode_w[i].get(now), 0, 1);
-            const l = color.toOklab(pal.accent[i]);
-            for (0..3) |k| lab[k] += l[k] * wgt;
-            total += wgt;
-        }
-        if (total < 1e-3) return pal.accent[0];
-        for (&lab) |*v| v.* /= total;
-        return color.fromOklab(lab, 1);
-    }
-
-    /// A capsule chip: `on` fills it with ink; returns its width.
-    fn chip(u: *Ui, b: *Batch, t: *const Text, x: f32, y: f32, label: []const u8, dot: ?Color, on: f32, id: Hit, idx: u8, now: u64) f32 {
-        const pal = &u.pal;
-        const hgt = u.d(36);
-        const lw = t.width(.label, label);
-        const dot_w: f32 = if (dot != null) u.d(14) else 0;
-        const cw = lw + dot_w + u.d(28);
-        b.scaleAbout(u.pressScale(id, idx, now, 0.06), x + cw / 2, y + hgt / 2);
-        const fill = color.mix(color.alpha(pal.ink, 0.06), pal.inverse, on);
-        b.box(.{ x, y, cw, hgt }, @splat(hgt / 2), fill, color.alpha(pal.faint, 0.6 * (1 - on)), u.d(1), true);
-        const ink = color.mix(pal.ink, pal.inverse_ink, on);
-        if (dot) |k| circle(b, x + u.d(14) + u.d(3.5), y + hgt / 2, u.d(4), k);
-        _ = t.draw(b, .label, x + u.d(14) + dot_w, t.baselineFor(.label, y + hgt / 2), ink, label);
-        u.reset(b);
-        u.addHit(.{ x - u.d(2), y - u.d(6), cw + u.d(4), hgt + u.d(12) }, id, idx);
-        return cw;
+        return color.mix(pal.accent[0], pal.accent[1], u.mode_t.get(now));
     }
 
     // ---------------------------------------------------------------------------------------
@@ -1405,11 +1302,9 @@ pub const Ui = struct {
     /// shows or hides) must keep frames coming, or the motion freezes on its first frame.
     fn springsActive(u: *Ui, now: u64) bool {
         var moving = false;
-        inline for (.{ &u.theme_t, &u.seg_x, &u.handle, &u.pulse, &u.panel, &u.hold_knob, &u.run_t, &u.tab_t, &u.fab_t, &u.filter_x, &u.filter_w, &u.chev, &u.press, &u.sheet_t, &u.menu.t, &u.menu.hl, &u.menu.hl_a, &u.banner.t, &u.toast.show }) |a| {
+        inline for (.{ &u.theme_t, &u.mode_t, &u.seg_x, &u.handle, &u.pulse, &u.panel, &u.hold_knob, &u.run_t, &u.tab_t, &u.fab_t, &u.filter_x, &u.chev, &u.press, &u.sheet_t, &u.menu.t, &u.menu.hl, &u.menu.hl_a, &u.banner.t, &u.toast.show }) |a| {
             moving = a.active(now) or moving;
         }
-        for (&u.mode_w) |*a| moving = a.active(now) or moving;
-        for (&u.hold_fill) |*a| moving = a.active(now) or moving;
         for (0..3) |s| {
             moving = u.sec_top[s].active(now) or moving;
             moving = u.sec_h[s].active(now) or moving;
@@ -1446,11 +1341,9 @@ pub const Ui = struct {
         }
         if (u.banner.until > 0 and now >= u.banner.until) u.dismissBanner(now);
         for (&u.scroll) |*s| moving = s.update(now) or moving;
-        // A finger resting on a reminder (it is pressing in), a hold filling, a drag.
-        if (u.gesture) |g| {
-            if (g.kind == .pending and g.hit.id == .row) moving = true;
-            if (g.kind == .hold or g.kind == .reorder) moving = true;
-        }
+        if (u.gesture) |g| if (g.kind == .reorder) {
+            moving = true;
+        };
         return moving;
     }
 
@@ -1472,28 +1365,18 @@ pub const Ui = struct {
         }
         moving = u.sweep.active(now) or moving;
 
-        u.tt = std.math.clamp(u.theme_t.get(now), 0, 2);
-        u.pal = theme.at(u.tt);
-        u.dk = std.math.clamp(u.tt, 0, 1);
-        u.fk = std.math.clamp(u.tt - 1, 0, 1);
+        u.dk = std.math.clamp(u.theme_t.get(now), 0, 1);
+        u.pal = theme.mix(&theme.light, &theme.dark, u.dk);
         u.accent = u.mixAccent(&u.pal, now);
-        b.text_gamma = gu.textGamma(u.tt);
+        b.text_gamma = shaders.textGamma(u.dk);
         u.hit_len = 0;
 
-        const header_h = u.d(60);
-        u.vp_top = u.top + header_h;
-        u.nav_top = u.h - u.bottom - u.d(10) - u.d(60);
-        u.fade = .{ u.vp_top, u.d(16), u.h, u.d(18) };
+        u.vp_top = @round(u.top + u.d(60));
+        u.nav_top = @round(u.h - u.bottom - u.d(64));
+        // Content fades out just under the header; the bar covers it at the bottom.
+        u.fade = .{ u.vp_top, u.d(10), u.h + u.d(10), u.d(1) };
 
-        // 1. The Frosted theme's restrained architectural room (analytical exp2 shader, no Kawase cost).
-        if (u.fk > 0.002) {
-            b.ambient = gu.ambient(u.modeWeights(now), u.w, u.h);
-            b.markLowOnly();
-            b.snapshotBlur();
-            b.backdrop = u.fk;
-        }
-
-        // 2. Both tabs' content (one fades and slides out as the other comes in).
+        // Both tabs' content (one fades and slides out as the other comes in).
         if (u.drag) |dr| {
             const sc = &u.scroll[1];
             const v = intent.edgeScrollSpeed(dr.y, u.vp_top, u.nav_top, u.d(72), u.d(900));
@@ -1504,7 +1387,7 @@ pub const Ui = struct {
             }
         }
         const tab_k = std.math.clamp(u.tab_t.get(now), -0.1, 1.1);
-        const slide = u.d(36);
+        const slide = u.d(28);
         inline for (.{ Tab.focus, Tab.tasks }) |tab| {
             const ti: usize = @backingInt(tab);
             const vis: f32 = if (tab == .focus) 1 - tab_k else tab_k;
@@ -1514,13 +1397,13 @@ pub const Ui = struct {
                 u.hits_on = u.st.tab == tab;
                 b.opacity = u.base_op;
                 u.reset(b);
-                b.clip = .{ 0, u.vp_top, u.w, u.h };
+                b.clip = .{ 0, u.vp_top, u.w, u.nav_top };
                 b.fade = true;
-                u.hit_clip = .{ 0, u.vp_top, u.w, u.h };
+                u.hit_clip = .{ 0, u.vp_top, u.w, u.nav_top };
                 const sc = &u.scroll[ti];
-                const y0 = u.vp_top - sc.pos;
+                const y0 = @round(u.vp_top - sc.pos);
                 const content_h = if (tab == .focus) u.focusContent(b, t, now, wall, left, y0) else u.tasksContent(b, t, now, wall, y0);
-                sc.setBounds(content_h - (u.h - u.vp_top), u.h - u.vp_top);
+                sc.setBounds(content_h - (u.nav_top - u.vp_top), u.nav_top - u.vp_top);
             }
         }
         u.base_dx = 0;
@@ -1532,11 +1415,8 @@ pub const Ui = struct {
         b.clip = .{ 0, 0, u.w, u.h };
         b.fade = false;
 
-        // 3. The header stays; content scrolls under it and fades out before it.
         u.header(b, t, perf, now, tab_k);
 
-        // 4. Everything that floats samples a live blur of all of the above.
-        b.snapshotBlur();
         u.navBar(b, t, now, wall, tab_k);
         u.toastLayer(b, t, now);
         u.bannerLayer(b, t, now, wall);
@@ -1546,70 +1426,43 @@ pub const Ui = struct {
         return moving or u.hold_hz or u.springsActive(now);
     }
 
-    /// Soft glowing orbs on deep slate, in the session's colour, ocean and warm amber. They take
-    /// the mode's colour as it changes, so the room itself says Focus or Break.
-    fn backdrop(u: *Ui, b: *Batch, now: u64) void {
-        _ = now;
-        const pal = &u.pal;
-        b.gradient(.{ 0, 0, u.w, u.h }, 0, pal.bg, color.mix(pal.bg, pal.surface, 0.9));
-        const orbs = [_]struct { x: f32, y: f32, r: f32, s: f32, k: Color, a: f32 }{
-            .{ .x = 0.16, .y = 0.27, .r = 150, .s = 70, .k = u.accent, .a = 0.62 },
-            .{ .x = 0.92, .y = 0.5, .r = 165, .s = 80, .k = color.mix(pal.accent[2], u.accent, 0.15), .a = 0.5 },
-            .{ .x = 0.28, .y = 0.84, .r = 140, .s = 70, .k = pal.amber, .a = 0.36 },
-            .{ .x = 0.78, .y = 0.12, .r = 90, .s = 50, .k = color.mix(pal.accent[1], pal.accent[2], 0.5), .a = 0.32 },
-        };
-        for (orbs) |o| {
-            const r = u.d(o.r);
-            const cx = o.x * u.w;
-            const cy = o.y * u.h;
-            b.shadow(.{ cx - r, cy - r, r * 2, r * 2 }, r, u.d(o.s), color.alpha(o.k, o.a));
-        }
-        b.opacity = 1;
-    }
-
     fn header(u: *Ui, b: *Batch, t: *const Text, perf: *const Perf, now: u64, tab_k: f32) void {
         const pal = &u.pal;
-        const m = u.d(20);
+        const m = u.d(margin);
         const cy = u.top + u.d(30);
         // Where am I: the title crossfades with the tab.
         const k = std.math.clamp(tab_k, 0, 1);
         b.opacity = 1 - k;
-        b.dx = -k * u.d(12);
-        _ = t.draw(b, .wordmark, m, t.baselineFor(.wordmark, cy) + u.d(1), pal.ink, "Tempo");
+        _ = t.draw(b, .title, m, t.baselineFor(.title, cy), pal.ink, "Focus");
         b.opacity = k;
-        b.dx = (1 - k) * u.d(12);
-        _ = t.draw(b, .wordmark, m, t.baselineFor(.wordmark, cy) + u.d(1), pal.ink, "Reminders");
+        const tw = t.draw(b, .title, m, t.baselineFor(.title, cy), pal.ink, "Tasks");
+        var nb: [8]u8 = undefined;
+        const left = u.st.activeCount();
+        if (left > 0) _ = t.draw(b, .title, m + tw + u.d(10), t.baselineFor(.title, cy), pal.muted, std.fmt.bufPrint(&nb, "{d}", .{left}) catch "");
         b.opacity = 1;
-        b.dx = 0;
 
-        // Theme: a sun that turns into a moon that turns into a pane of frosted glass.
+        // Light or dark: the sun or the moon now showing.
         const tr = u.d(22);
-        const tx = u.w - m - tr;
-        b.scaleAbout(u.pressScale(.theme, 0, now, 0.08), tx, cy);
-        b.box(.{ tx - tr, cy - tr, tr * 2, tr * 2 }, @splat(tr), color.alpha(pal.surface, 1 - 0.75 * u.fk), color.alpha(color.mix(pal.faint, pal.glass_rim, u.fk), 0.8), u.d(1), true);
-        const tt = u.tt;
-        const sun_a = std.math.clamp(1 - tt, 0, 1);
-        const moon_a = std.math.clamp(1 - @abs(tt - 1), 0, 1);
-        const glass_a = std.math.clamp(tt - 1, 0, 1);
-        if (sun_a > 0.01) {
-            b.opacity = sun_a;
-            t.drawIconScaled(b, .sun, tx, cy, 0.78 + 0.22 * sun_a, pal.ink);
+        const tx = u.w - m - u.d(11);
+        b.scaleAbout(u.pressScale(.theme, 0, now, 0.1), tx, cy);
+        if (u.dk < 0.99) {
+            b.opacity = 1 - u.dk;
+            t.drawIcon(b, .sun, tx, cy, pal.ink);
         }
-        if (moon_a > 0.01) {
-            b.opacity = moon_a;
-            t.drawIconScaled(b, .moon, tx, cy, 0.78 + 0.22 * moon_a, pal.ink);
-        }
-        if (glass_a > 0.01) {
-            b.opacity = glass_a;
-            t.drawIconScaled(b, .frost, tx, cy, 0.78 + 0.22 * glass_a, pal.ink);
+        if (u.dk > 0.01) {
+            b.opacity = u.dk;
+            t.drawIcon(b, .moon, tx, cy, pal.ink);
         }
         b.opacity = 1;
         b.resetTransform();
-        u.addHit(.{ tx - u.d(24), cy - u.d(24), u.d(48), u.d(48) }, .theme, 0);
+        u.addHit(.{ tx - u.d(26), cy - u.d(26), u.d(52), u.d(52) }, .theme, 0);
+        if (u.dev) u.perfChip(b, t, perf, now, tx - tr - u.d(12), cy);
+    }
 
-        // Perf chip: the worst CPU time of the frames in the last quarter second, and a dot
-        // that says whether they all made the 6 ms budget (`perf.budget_us`). Latched four times
-        // a second: readable, and it does not change the blur under a full-screen scrim every frame.
+    /// The frame timer's chip (`debug.tempo.perf 1`): the worst CPU time of the frames in the last
+    /// quarter second, and a dot that says whether they all made the 6 ms budget.
+    fn perfChip(u: *Ui, b: *Batch, t: *const Text, perf: *const Perf, now: u64, right: f32, cy: f32) void {
+        const pal = &u.pal;
         const budget_us = perf_mod.budget_us;
         if (u.chip_at == 0 or now -| u.chip_at >= 250 * std.time.ns_per_ms) {
             u.chip_at = now;
@@ -1625,20 +1478,13 @@ pub const Ui = struct {
         }
         var buf: [32]u8 = undefined;
         const label = if (perf.len == 0) "perf" else std.fmt.bufPrint(&buf, "{d:.2} ms", .{u.chip_us / 1000}) catch "perf";
-        const lw = t.width(.tiny, label);
-        const chip_w = lw + u.d(30);
-        const chip_h = u.d(32);
-        const cx1 = tx - tr - u.d(12);
-        const cx0 = cx1 - chip_w;
-        b.scaleAbout(u.pressScale(.perf, 0, now, 0.06), cx0 + chip_w / 2, cy);
-        const open = std.math.clamp(u.panel.get(now), 0, 1);
-        const chip_bg = color.mix(color.alpha(pal.surface, 1 - 0.75 * u.fk), pal.inverse, open);
-        const chip_ink = color.mix(pal.muted, pal.inverse_ink, open);
-        b.box(.{ cx0, cy - chip_h / 2, chip_w, chip_h }, @splat(chip_h / 2), chip_bg, color.alpha(color.mix(pal.faint, pal.glass_rim, u.fk), 0.8 * (1 - open)), u.d(1), true);
-        circle(b, cx0 + u.d(14), cy, u.d(3.5), if (u.chip_ok) pal.accent[1] else pal.danger);
-        _ = t.draw(b, .tiny, cx0 + u.d(23), t.baselineFor(.tiny, cy), chip_ink, label);
-        b.resetTransform();
-        u.addHit(.{ cx0 - u.d(4), cy - u.d(24), chip_w + u.d(8), u.d(48) }, .perf, 0);
+        const w = t.width(.tiny, label) + u.d(30);
+        const h = u.d(32);
+        const x = right - w;
+        u.surface(b, .{ x, cy - h / 2, w, h }, h / 2);
+        circle(b, x + u.d(14), cy, u.d(3.5), if (u.chip_ok) pal.accent[1] else pal.danger);
+        _ = t.draw(b, .tiny, x + u.d(23), t.baselineFor(.tiny, cy), pal.muted, label);
+        u.addHit(.{ x - u.d(4), cy - u.d(24), w + u.d(8), u.d(48) }, .perf, 0);
     }
 
     // ---------------------------------------------------------------------------------------
@@ -1647,272 +1493,152 @@ pub const Ui = struct {
     /// Lays out and draws the Focus tab from `y0`; returns its height.
     fn focusContent(u: *Ui, b: *Batch, t: *const Text, now: u64, wall: i64, left_ms: i64, y0: f32) f32 {
         const pal = &u.pal;
-        const m = u.d(20);
-        var y = y0 + u.d(4);
+        const m = u.d(margin);
+        const cw = u.w - 2 * m;
+        const mi = @backingInt(u.st.mode);
+        // The ring takes the room the rest leaves, so everything fits without scrolling; what is
+        // left over after that opens the gaps.
+        const room = u.nav_top - u.vp_top;
+        const rest = u.d(8 + 44 + 24 + 24 + 46 + 12 + 60 + 24 + 64 + 12 + 46 + 20);
+        const dia = @round(std.math.clamp(room - rest, u.d(220), @min(cw, u.d(340))));
+        const gap = std.math.clamp((room - rest - dia) / 3, 0, u.d(36));
+        var y = y0 + u.d(8);
 
-        // Session kind: a segmented control whose thumb springs across.
+        // What kind of session: a segmented control whose thumb springs across.
         {
-            const sh = u.d(48);
-            const sw = u.w - 2 * m;
-            u.card(b, .{ m, y, sw, sh }, @splat(sh / 2), pal.sunken);
-            const seg_w = (sw - u.d(8)) / 3;
-            const sx = std.math.clamp(u.seg_x.get(now), -0.2, 2.2);
-            const thumb_x = m + u.d(4) + sx * seg_w;
-            b.shadow(.{ thumb_x, y + u.d(5), seg_w, sh - u.d(8) }, (sh - u.d(8)) / 2, u.d(3), color.alpha(pal.shadow, 0.16 * (1 - u.fk)));
-            b.rect(.{ thumb_x, y + u.d(4), seg_w, sh - u.d(8) }, (sh - u.d(8)) / 2, color.mix(pal.surface, color.alpha(pal.ink, 0.14), u.fk), true);
-            const names = [_][]const u8{ "Focus", "Short break", "Long break" };
-            for (names, 0..) |name, i| {
+            const sh = u.d(44);
+            b.box(crisp(.{ m, y, cw, sh }), @splat(u.d(14)), pal.sunken, clear, 0, true);
+            const seg_w = (cw - u.d(6)) / 2;
+            const sx = std.math.clamp(u.seg_x.get(now), -0.02, 1.02);
+            const thumb: [4]f32 = .{ m + u.d(3) + sx * seg_w, y + u.d(3), seg_w, sh - u.d(6) };
+            b.box(thumb, @splat(u.d(11)), pal.raised, pal.faint, u.hair(), true);
+            for ([_][]const u8{ "Focus", "Break" }, 0..) |name, i| {
                 const fi: f32 = @floatFromInt(i);
                 const near = 1 - std.math.clamp(@abs(sx - fi), 0, 1);
-                const cx = m + u.d(4) + seg_w * (fi + 0.5);
-                b.scaleAbout(u.pressScale(.seg, @intCast(i), now, 0.05), cx, y + sh / 2);
-                const ink = color.mix(pal.muted, pal.ink, near);
-                const lw = t.width(.label, name);
-                const x0 = cx - (lw + u.d(12)) / 2;
-                circle(b, x0 + u.d(3), y + sh / 2, u.d(3.5), color.alpha(pal.accent[i], 0.55 + 0.45 * near));
-                _ = t.draw(b, .label, x0 + u.d(12), t.baselineFor(.label, y + sh / 2), ink, name);
-                u.reset(b);
-                u.addHit(.{ cx - seg_w / 2, y, seg_w, sh }, .seg, @intCast(i));
+                const cx = m + u.d(3) + seg_w * (fi + 0.5);
+                t.drawCentered(b, .label, cx, t.baselineFor(.label, y + sh / 2), color.mix(pal.muted, pal.ink, near), name);
+                u.addHit(.{ cx - seg_w / 2, y - u.d(2), seg_w, sh + u.d(4) }, .seg, @intCast(i));
             }
-            y += sh + u.d(26);
+            y += sh + u.d(24) + gap;
         }
 
-        // The dial.
+        // The ring.
         {
-            const dia = @min(u.w - 2 * m, u.d(336));
-            const R = dia / 2;
             const cx = u.w / 2;
-            const cy = y + R;
-            u.dial_geo = .{ cx + u.base_dx, cy, R };
-            u.dial(b, t, now, left_ms, cx, cy, R);
-            u.addHit(.{ cx - R, cy - R, dia, dia }, .dial, 0);
-            y += dia + u.d(28);
+            const cy = @round(y + dia / 2);
+            u.dial_geo = .{ cx + u.base_dx, cy, dia / 2 };
+            u.dial(b, t, now, left_ms, cx, cy, dia / 2);
+            u.addHit(.{ cx - dia / 2, cy - dia / 2, dia, dia }, .dial, 0);
+            y += dia + u.d(24) + gap;
         }
 
-        // Hold-to-reset, start/pause, skip.
+        // Before a session, how long; during one, ways out of it. The same place and size, so
+        // the big button under them never moves.
         {
-            const cy = y + u.d(32);
-            const cx = u.w / 2;
-            const pw = u.d(184);
-            const ph = u.d(64);
-            const s = u.pressScale(.primary, 0, now, 0.045);
-            b.scaleAbout(s, cx, cy);
-            b.shadowUnder(.{ cx - pw / 2 + u.d(8), cy - ph / 2 + u.d(10), pw - u.d(16), ph }, ph / 2, u.d(12), color.alpha(u.accent, 0.34 * (1 - 0.6 * u.dk)), .{ cx - pw / 2, cy - ph / 2, pw, ph }, ph / 2);
-            b.rect(.{ cx - pw / 2, cy - ph / 2, pw, ph }, ph / 2, u.accent, true);
+            const g = u.d(8);
+            const h = u.d(46);
+            if (u.st.run == .idle) {
+                const w = (cw - 3 * g) / 4;
+                for (presets[mi], 0..) |minutes, i| {
+                    var pb: [12]u8 = undefined;
+                    const label = std.fmt.bufPrint(&pb, "{d} min", .{minutes}) catch "";
+                    const x = m + @as(f32, @floatFromInt(i)) * (w + g);
+                    u.option(b, t, .{ x, y, w, h }, label, u.st.minutes[mi] == minutes, .preset, @intCast(i), now);
+                }
+            } else {
+                const w = (cw - g) / 2;
+                u.option(b, t, .{ m, y, w, h }, "Reset", false, .reset, 0, now);
+                u.option(b, t, .{ m + w + g, y, w, h }, if (u.st.mode == .focus) "Skip to break" else "Skip break", false, .skip, 0, now);
+            }
+            y += h + u.d(12);
+        }
+
+        // Start, pause, resume.
+        {
+            const h = u.d(60);
             const label: []const u8 = switch (u.st.run) {
                 .idle => if (u.st.mode == .focus) "Start focus" else "Start break",
                 .running => "Pause",
                 .paused => "Resume",
             };
-            const lw = t.width(.button, label);
-            const iw = u.d(16);
-            const gap = u.d(8);
-            // Slight optical left bias (-1 dp) balances the icon's open space against the solid word.
-            const x0 = cx - (lw + iw + gap) / 2 - u.d(1);
-            const ink = pal.on_accent;
+            b.scaleAbout(u.pressScale(.primary, 0, now, 0.025), m + cw / 2, y + h / 2);
+            // Running, the button steps back: the time is what matters then.
             const rk = std.math.clamp(u.run_t.get(now), 0, 1);
-            // Play morphs to pause via crisp optically centered atlas icons.
-            if (1 - rk > 0.01) {
-                u.op(b, 1 - rk);
-                t.drawIconScaled(b, .play, x0 + iw / 2, cy, 0.85 + 0.15 * (1 - rk), ink);
-            }
-            if (rk > 0.01) {
-                u.op(b, rk);
-                t.drawIconScaled(b, .pause, x0 + iw / 2, cy, 0.85 + 0.15 * rk, ink);
-            }
-            u.op(b, 1);
-            _ = t.draw(b, .button, x0 + iw + gap, t.baselineFor(.button, cy), ink, label);
+            b.box(crisp(.{ m, y, cw, h }), @splat(u.d(18)), color.mix(u.accent, pal.raised, rk), color.alpha(pal.faint, rk), u.hair(), true);
+            t.drawCentered(b, .button, m + cw / 2, t.baselineFor(.button, y + h / 2), color.mix(pal.on_accent, pal.ink, rk), label);
             u.reset(b);
-            u.addHit(.{ cx - pw / 2, cy - ph / 2, pw, ph }, .primary, 0);
-
-            const r = u.d(28);
-            const side = pw / 2 + u.d(22) + r;
-            const reset_on = u.st.run != .idle;
-            inline for (.{ Hit.reset, Hit.skip }, .{ -1.0, 1.0 }) |id, dir| {
-                const bx = cx + side * dir;
-                const enabled = id != .reset or reset_on;
-                var fill: f32 = 0;
-                if (id == .reset) {
-                    fill = std.math.clamp(u.hold_fill[0].get(now), 0, 1);
-                    if (u.holding) |hd| if (hd.id == .reset and !hd.done) {
-                        fill = holdEase(@as(f32, @floatFromInt(now -| hd.t0)) / @as(f32, @floatFromInt(intent.hold_ns)));
-                    };
-                }
-                b.scaleAbout(u.pressScale(id, 0, now, 0.06) - 0.04 * fill, bx, cy);
-                u.op(b, if (enabled) 1 else 0.45);
-                u.card(b, .{ bx - r, cy - r, r * 2, r * 2 }, @splat(r), pal.surface);
-                ring(b, bx, cy, r, u.d(1), color.alpha(pal.faint, 0.8 * (1 - u.fk)));
-                const ic = pal.ink;
-                if (id == .reset) {
-                    // Clean Lucide RotateCcw icon; around it, the hold's progress ring.
-                    t.drawIcon(b, .reset, bx, cy, ic);
-                    if (fill > 0.003) {
-                        b.arc(bx, cy, r + u.d(5), u.d(3.5), 0, @max(fill * tau, 0.01), u.accent);
-                    }
-                } else {
-                    t.drawIcon(b, .skip, bx, cy, ic);
-                }
-                u.op(b, 1);
-                u.reset(b);
-                if (enabled) u.addHit(.{ bx - r - u.d(4), cy - r - u.d(4), r * 2 + u.d(8), r * 2 + u.d(8) }, id, 0);
-            }
-            const hint_k = if (u.holding) |hd| (if (hd.id == .reset and !hd.done) @as(f32, 1) else 0) else 0;
-            if (hint_k > 0) {
-                u.op(b, 0.9);
-                t.drawCentered(b, .tiny, cx - side, cy + r + u.d(22), u.accent, "Keep holding");
-                u.op(b, 1);
-            }
-            y += u.d(64) + u.d(34);
+            u.addHit(.{ m, y, cw, h }, .primary, 0);
+            y += h + u.d(24) + gap;
         }
 
-        // Now focusing on: the reminder sessions count towards.
+        // The task that sessions count towards.
         {
-            const ch = u.d(76);
-            const cw = u.w - 2 * m;
-            const s = u.pressScale(.now_card, 0, now, 0.025);
-            b.scaleAbout(s, m + cw / 2, y + ch / 2);
-            u.card(b, .{ m, y, cw, ch }, @splat(u.d(24)), pal.surface);
-            if (u.fk < 0.99) b.box(.{ m, y, cw, ch }, @splat(u.d(24)), clear, color.alpha(pal.faint, 0.5 * (1 - u.fk)), u.d(1), true);
-            const px = m + u.d(20);
-            _ = t.draw(b, .caps, px, y + u.d(27), pal.muted, "NOW FOCUSING ON");
+            const h = u.d(64);
+            u.surface(b, .{ m, y, cw, h }, u.d(18));
+            const p = u.pressK(.{ .id = .now_card }, now);
+            if (p > 0.01) b.rect(crisp(.{ m, y, cw, h }), u.d(18), color.alpha(pal.ink, 0.06 * p), true);
+            const px = m + u.d(18);
             const ci = u.st.current;
-            if (ci >= 0 and ci < u.st.task_count) {
-                const tk = &u.st.tasks[@intCast(ci)];
-                circle(b, px + u.d(5), y + u.d(52), u.d(5), u.prioColor(tk.priority));
-                _ = t.drawFit(b, .body_med, px + u.d(18), t.baselineFor(.body_med, y + u.d(52)), pal.ink, tk.name(), cw - u.d(120));
-                // Sessions planned and done.
-                const est: usize = @max(tk.est, 1);
-                const pip = u.d(7.2);
-                const total_w = @as(f32, @floatFromInt(est)) * u.d(11);
-                const rx = m + cw - u.d(48) - total_w;
-                for (0..est) |k| {
-                    const pxk = rx + @as(f32, @floatFromInt(k)) * u.d(11) + pip / 2;
-                    if (k < tk.sessions) circle(b, pxk, y + u.d(52), pip / 2, u.accent) else ring(b, pxk, y + u.d(52), pip / 2, u.d(1.3), pal.faint);
-                }
-            } else {
-                _ = t.draw(b, .body, px, t.baselineFor(.body, y + u.d(52)), pal.muted, "Pick a reminder to focus on");
-            }
-            // Optically centered chevron to the list.
-            t.drawIcon(b, .chevron_right, m + cw - u.d(24), y + ch / 2, pal.muted);
-            u.reset(b);
-            u.addHit(.{ m, y, cw, ch }, .now_card, 0);
-            y += ch + u.d(16);
+            const picked = ci >= 0 and ci < u.st.task_count;
+            _ = t.draw(b, .small, px, y + u.d(25), pal.muted, if (picked) "Working on" else "Working on nothing yet");
+            _ = t.drawFit(b, .body_med, px, y + u.d(48), pal.ink, if (picked) u.st.tasks[@intCast(ci)].name() else "Choose a task", cw - u.d(64));
+            t.drawIcon(b, .chevron_right, m + cw - u.d(24), y + h / 2, pal.muted);
+            u.addHit(.{ m, y, cw, h }, .now_card, 0);
+            y += h + u.d(12);
         }
 
-        // Today.
+        // Today: how long, how many sessions, and how far to the goal.
         {
-            const ch = u.d(124);
-            const cw = u.w - 2 * m;
-            u.card(b, .{ m, y, cw, ch }, @splat(u.d(26)), pal.sunken);
-            const px = m + u.d(22);
-            var date_buf: [40]u8 = undefined;
-            const date = todayLabel(&date_buf, wall);
-            _ = t.draw(b, .caps, px, y + u.d(30), pal.muted, date);
-            var sbuf: [24]u8 = undefined;
+            var tb: [32]u8 = undefined;
             const mins: i64 = @divFloor(u.st.focus_ms, 60_000);
-            const stat = if (mins >= 60)
-                std.fmt.bufPrint(&sbuf, "{d}h {d:0>2}m", .{ @divFloor(mins, 60), @mod(mins, 60) }) catch ""
+            const total = if (mins >= 60)
+                std.fmt.bufPrint(&tb, "{d} h {d} min today", .{ @divFloor(mins, 60), @mod(mins, 60) }) catch ""
             else
-                std.fmt.bufPrint(&sbuf, "{d}m", .{mins}) catch "";
-            const sw = t.draw(b, .stat, px - u.d(2), y + u.d(82), pal.ink, stat);
-            _ = t.draw(b, .small, px + sw + u.d(8), y + u.d(82), pal.muted, "focused");
-
-            const goal = u.st.goal;
-            const pip = u.d(11);
-            const gap = u.d(6);
-            const row_w = @as(f32, @floatFromInt(goal)) * pip + @as(f32, @floatFromInt(goal - 1)) * gap;
-            const rx = m + cw - u.d(22) - row_w;
-            var gbuf: [32]u8 = undefined;
-            const gl = std.fmt.bufPrint(&gbuf, "{d} of {d} sessions", .{ u.st.sessions, goal }) catch "";
-            _ = t.draw(b, .small, m + cw - u.d(22) - t.width(.small, gl), y + u.d(82), pal.muted, gl);
-            for (0..goal) |i| {
-                const pxi = rx + @as(f32, @floatFromInt(i)) * (pip + gap) + pip / 2;
-                const pyi = y + u.d(24);
-                if (i < u.st.sessions) circle(b, pxi, pyi, pip / 2, pal.accent[0]) else ring(b, pxi, pyi, pip / 2, u.d(1.5), pal.faint);
-            }
-            if (u.st.sessions == 0) _ = t.draw(b, .small, px, y + u.d(106), pal.muted, "Your first session sets the pace.");
-            y += ch;
+                std.fmt.bufPrint(&tb, "{d} min today", .{mins}) catch "";
+            const by = y + u.d(24);
+            _ = t.draw(b, .label, m + u.d(2), by, pal.ink, total);
+            var gb: [32]u8 = undefined;
+            const goal = @max(u.st.goal, 1);
+            const s = std.fmt.bufPrint(&gb, "{d} of {d} sessions", .{ u.st.sessions, goal }) catch "";
+            _ = t.draw(b, .small, m + cw - u.d(2) - t.width(.small, s), by, pal.muted, s);
+            const bar: [4]f32 = crisp(.{ m, y + u.d(38), cw, u.d(6) });
+            b.rect(bar, bar[3] / 2, pal.track, false);
+            const k = @min(@as(f32, @floatFromInt(u.st.sessions)) / @as(f32, @floatFromInt(goal)), 1);
+            if (k > 0) b.rect(.{ bar[0], bar[1], @max(bar[2] * k, bar[3]), bar[3] }, bar[3] / 2, u.accent, false);
+            y += u.d(46);
         }
-        // Room to scroll everything clear of the floating bar.
-        return y - y0 + (u.h - u.nav_top) + u.d(28);
+        _ = wall;
+        return y - y0 + u.d(20);
     }
 
     fn dial(u: *Ui, b: *Batch, t: *const Text, now: u64, left_ms: i64, cx: f32, cy: f32, R0: f32) void {
         const pal = &u.pal;
-        const pulse = u.pulse.get(now);
-        const R = R0 * (1 + 0.025 * pulse);
-        const dark = u.dk;
+        const R = R0 * (1 + 0.025 * u.pulse.get(now));
+        const sweep_ang = std.math.clamp(u.sweep.get(now), 0, 1) * tau;
+        const idle = u.st.run == .idle;
 
-        // A raised plate whose shadow carries the session's colour: a warm glow in the light, an
-        // ember in the dark; in the Frosted theme, a disc of glass over the glowing room.
-        const glow = color.mix(pal.shadow, u.accent, 0.5 + 0.3 * dark);
-        if (u.fk < 0.99) b.shadowUnder(.{ cx - R, cy - R + u.d(10), R * 2, R * 2 }, R, u.d(20), color.alpha(glow, (0.26 + 0.2 * dark) * (1 - u.fk)), .{ cx - R, cy - R, R * 2, R * 2 }, R);
-        u.card(b, .{ cx - R, cy - R, R * 2, R * 2 }, @splat(R), pal.surface);
-        if (u.fk < 0.99) b.arc(cx, cy, R - u.d(0.5), u.d(1), 0, tau, color.alpha(pal.faint, 0.45 * (1 - u.fk)));
-
-        const sweep = std.math.clamp(u.sweep.get(now), 0, 1);
-        const sweep_ang = sweep * tau;
-
-        // Sixty minute ticks; the ones the session covers light up.
-        for (0..60) |i| {
-            const fi: f32 = @floatFromInt(i);
-            const a = fi / 60.0 * tau;
-            const major = i % 5 == 0;
-            const r_out = R - u.d(11);
-            const r_in = r_out - (if (major) u.d(11) else u.d(5.5));
-            const s = @sin(a);
-            const co = @cos(a);
-            const lit = a < sweep_ang - 0.001 or (i == 0 and sweep > 0);
-            const k = if (lit) color.alpha(u.accent, if (major) 1 else 0.75) else if (major) pal.muted else pal.faint;
-            b.line(cx + s * r_in, cy - co * r_in, cx + s * r_out, cy - co * r_out, if (major) u.d(2.2) else u.d(1.4), k);
-        }
-        const nr = R - u.d(36);
-        inline for (.{ "0", "15", "30", "45" }, 0..) |label, i| {
-            const a = @as(f32, @floatFromInt(i)) * tau / 4.0;
-            // Fade quarter labels softly when the idle dial handle sits right over them (e.g. 30:00).
-            var da = @abs(@mod(sweep_ang - a + std.math.pi, tau) - std.math.pi);
-            if (u.st.run != .idle) da = std.math.pi;
-            const vis = std.math.clamp((da - 0.14) / 0.16, 0, 1);
-            if (vis > 0.01) {
-                const nx = cx + @sin(a) * nr;
-                const ny = cy - @cos(a) * nr;
-                t.drawCentered(b, .tiny, nx, t.baselineFor(.tiny, ny), color.alpha(pal.muted, vis), label);
-            }
+        const tr = R - u.d(14);
+        const tw = u.d(8);
+        b.arc(cx, cy, tr, tw, 0, tau, pal.track);
+        if (sweep_ang > 0.003) b.arc(cx, cy, tr, tw, 0, sweep_ang, u.accent);
+        if (idle) {
+            // The handle, to drag: only while there is a length to set.
+            const hr = u.d(13) * (1 + 0.2 * u.handle.get(now));
+            const hx = cx + @sin(sweep_ang) * tr;
+            const hy = cy - @cos(sweep_ang) * tr;
+            b.box(.{ hx - hr, hy - hr, hr * 2, hr * 2 }, @splat(hr), pal.knob, u.accent, u.d(4), false);
         }
 
-        const tr = R - u.d(56);
-        const tw = u.d(12);
-        b.arc(cx, cy, tr, tw, 0, tau, color.mix(pal.track, color.alpha(pal.ink, 0.12), u.fk));
-        if (sweep > 0.0005) b.arc(cx, cy, tr, tw, 0, @max(sweep_ang, 0.001), u.accent);
-
-        const hs = 1 + 0.22 * u.handle.get(now);
-        const hx = cx + @sin(sweep_ang) * tr;
-        const hy = cy - @cos(sweep_ang) * tr;
-        const hr = u.d(13) * hs;
-        if (u.st.run == .idle) {
-            b.shadow(.{ hx - hr, hy - hr + u.d(3), hr * 2, hr * 2 }, hr, u.d(4), color.alpha(pal.shadow, 0.25 + 0.2 * dark));
-            b.box(.{ hx - hr, hy - hr, hr * 2, hr * 2 }, @splat(hr), color.mix(pal.surface, pal.inverse, u.fk), u.accent, u.d(3.5), false);
-        } else {
-            circle(b, hx, hy, u.d(4), color.mix(pal.surface, pal.inverse, u.fk));
-        }
-
-        const head: []const u8 = switch (u.st.mode) {
-            .focus => "Deep work",
-            .short => "Breathe",
-            .long => "Long rest",
-        };
-        t.drawCentered(b, .headline, cx, cy - u.d(44), u.accent, head);
         const secs: i64 = if (u.dragging_dial) @as(i64, u.st.minutes[@backingInt(u.st.mode)]) * 60 else @divFloor(left_ms + 999, 1000);
         var tb: [16]u8 = undefined;
-        const time = std.fmt.bufPrint(&tb, "{d:0>2}:{d:0>2}", .{ @as(u64, @intCast(@divFloor(secs, 60))), @as(u64, @intCast(@mod(secs, 60))) }) catch "";
-        t.drawCentered(b, .timer, cx, t.baselineFor(.timer, cy + u.d(8)), pal.ink, time);
+        t.drawCentered(b, .timer, cx, t.baselineFor(.timer, cy - u.d(6)), pal.ink, clockText(&tb, secs * 1000 - 999));
         var cb: [64]u8 = undefined;
         const cap: []const u8 = switch (u.st.run) {
-            .idle => if (u.dragging_dial) "Release to set" else "Drag the ring to set",
+            .idle => "Drag the ring to set",
             .running => endsAt(&cb, u.st.end_ms),
             .paused => "Paused",
         };
-        t.drawCentered(b, .small, cx, cy + u.d(58), pal.muted, cap);
+        t.drawCentered(b, .small, cx, cy + u.d(62), pal.muted, cap);
     }
 
     // ---------------------------------------------------------------------------------------
@@ -1922,73 +1648,36 @@ pub const Ui = struct {
         const pal = &u.pal;
         const m = u.d(20);
         const cw = u.w - 2 * m;
-        const row_h = u.d(70);
+        const row_h = u.d(66);
         const n = u.st.task_count;
-        var y: f32 = u.d(2);
+        var y: f32 = u.d(8);
 
         // Live reorder: the dragged reminder takes the slot under its centre (within its
         // section); each change of slot is a detent.
         if (u.drag) |dr| u.reorderStep(dr, y0, row_h, now, wall);
 
-        // Summary.
+        // Which list, a highlight springing between them.
         {
-            var overdue: usize = 0;
-            for (u.st.tasks[0..n]) |tk| {
-                if (tk.done == 0 and tk.due_ms > 0 and tk.due_ms <= wall) overdue += 1;
-            }
-            var sb: [64]u8 = undefined;
-            const s = if (overdue > 0)
-                std.fmt.bufPrint(&sb, "{d} to do \u{00B7} {d} overdue \u{00B7} {d} done", .{ u.st.activeCount(), overdue, u.st.doneCount() }) catch ""
-            else
-                std.fmt.bufPrint(&sb, "{d} to do \u{00B7} {d} done", .{ u.st.activeCount(), u.st.doneCount() }) catch "";
-            _ = t.draw(b, .small, m + u.d(2), y0 + y + u.d(16), pal.muted, s);
-            y += u.d(32);
-        }
-
-        // Filter chips, a highlight springing between them.
-        {
-            var x = m;
-            var xs: [4]f32 = undefined;
-            var ws: [4]f32 = undefined;
-            for (filter_names, 0..) |name, i| {
-                const lw = t.width(.label, name);
-                const dot_w: f32 = if (i > 0) u.d(14) else 0;
-                xs[i] = x;
-                ws[i] = lw + dot_w + u.d(28);
-                x += ws[i] + u.d(8);
-            }
-            const sel = @min(u.st.filter_tag, 3);
-            if (!u.filter_placed) {
-                u.filter_x.set(xs[sel]);
-                u.filter_w.set(ws[sel]);
-                u.filter_placed = true;
-            } else {
-                u.filter_x.to(xs[sel], now);
-                u.filter_w.to(ws[sel], now);
-            }
+            const hgt = u.d(40);
+            const g = u.d(8);
+            const ws = (cw - 3 * g) / 4;
+            const sel: f32 = @floatFromInt(@min(u.st.filter_tag, 3));
+            u.filter_x.to(sel, now);
             const cy = y0 + y;
-            const hgt = u.d(36);
             for (filter_names, 0..) |_, i| {
-                b.box(.{ xs[i], cy, ws[i], hgt }, @splat(hgt / 2), color.alpha(pal.ink, 0.05 + 0.03 * u.fk), color.alpha(pal.faint, 0.6 * (1 - u.fk)), u.d(1), true);
+                const x = m + @as(f32, @floatFromInt(i)) * (ws + g);
+                b.box(crisp(.{ x, cy, ws, hgt }), @splat(u.d(13)), pal.sunken, pal.faint, u.hair(), true);
             }
-            b.rect(.{ u.filter_x.get(now), cy, u.filter_w.get(now), hgt }, hgt / 2, pal.inverse, true);
-            const hx0 = u.filter_x.get(now);
-            const hx1 = hx0 + u.filter_w.get(now);
+            const hx = u.filter_x.get(now);
+            b.rect(.{ m + hx * (ws + g), cy, ws, hgt }, u.d(13), pal.inverse, true);
             for (filter_names, 0..) |name, i| {
-                const mid = xs[i] + ws[i] / 2;
-                const on: f32 = if (mid > hx0 and mid < hx1) 1 else 0;
-                b.scaleAbout(u.pressScale(.filter, @intCast(i), now, 0.06), mid, cy + hgt / 2);
-                const ink = color.mix(pal.ink, pal.inverse_ink, on);
-                var tx = xs[i] + u.d(14);
-                if (i > 0) {
-                    circle(b, tx + u.d(3.5), cy + hgt / 2, u.d(4), u.tagColor(@fromBackingInt(@intCast(i - 1))));
-                    tx += u.d(14);
-                }
-                _ = t.draw(b, .label, tx, t.baselineFor(.label, cy + hgt / 2), ink, name);
-                u.reset(b);
-                u.addHit(.{ xs[i] - u.d(4), cy - u.d(6), ws[i] + u.d(8), hgt + u.d(12) }, .filter, @intCast(i));
+                const fi: f32 = @floatFromInt(i);
+                const mid = m + fi * (ws + g) + ws / 2;
+                const on = 1 - std.math.clamp(@abs(hx - fi), 0, 1);
+                t.drawCentered(b, .label, mid, t.baselineFor(.label, cy + hgt / 2), color.mix(pal.ink, pal.inverse_ink, on), name);
+                u.addHit(.{ mid - ws / 2 - g / 2, cy - u.d(4), ws + g, hgt + u.d(8) }, .filter, @intCast(i));
             }
-            y += hgt + u.d(18);
+            y += hgt + u.d(12);
         }
 
         // Sections: target layout first (content coordinates), then drawing.
@@ -1998,7 +1687,7 @@ pub const Ui = struct {
             const s = @backingInt(u.rowSection(i, now, wall));
             if (u.passesFilter(i)) totals[s] += 1;
         }
-        const header_h = u.d(42);
+        const header_h = u.d(40);
         const empty_h = u.d(76);
         var card_top: [3]f32 = @splat(0);
         var card_h: [3]f32 = @splat(0);
@@ -2069,26 +1758,23 @@ pub const Ui = struct {
                 b.line(p1[0], p1[1], p2[0], p2[1], u.d(2), pal.muted);
                 hx += u.d(18);
             }
-            const lw = t.draw(b, .caps, hx, hy, pal.muted, section_names[s]);
+            const lw = t.draw(b, .label, hx, hy, pal.ink, section_names[s]);
             var nb: [8]u8 = undefined;
             const ns = std.fmt.bufPrint(&nb, "{d}", .{totals[s]}) catch "";
-            const bw = t.width(.tiny, ns) + u.d(14);
-            const bx = hx + lw + u.d(8);
-            b.rect(.{ bx, hy - u.d(14), bw, u.d(20) }, u.d(10), color.alpha(if (sec == .today) u.accent else pal.ink, if (sec == .today) 0.16 else 0.08), true);
-            _ = t.draw(b, .tiny, bx + u.d(7), t.baselineFor(.tiny, hy - u.d(4)), if (sec == .today) color.mix(u.accent, pal.ink, 0.25) else pal.muted, ns);
+            _ = t.draw(b, .label, hx + lw + u.d(8), hy, pal.muted, ns);
             if (sec == .completed) {
-                u.addHit(.{ m, top, bx + bw - m + u.d(16), header_h }, .section, 0);
-                u.clearPill(b, t, now, top + u.d(4), m + cw);
+                const w = u.d(76);
+                u.addHit(.{ m, top, cw - w, header_h }, .section, 0);
+                const p = u.pressK(.{ .id = .clear_done }, now);
+                _ = t.draw(b, .label, m + cw - u.d(4) - t.width(.label, "Clear"), hy, color.mix(pal.muted, pal.ink, p), "Clear");
+                u.addHit(.{ m + cw - w, top, w, header_h }, .clear_done, 0);
             }
             if (ch > 0.5) {
-                const r = u.d(22);
-                if (u.dk < 0.98 and u.fk < 0.5)
-                    b.shadowUnder(.{ m + u.d(4), top + header_h + u.d(6), cw - u.d(8), ch }, r, u.d(14), color.alpha(pal.shadow, 0.06 + 0.2 * u.dk), .{ m, top + header_h, cw, ch }, r);
-                u.card(b, .{ m, top + header_h, cw, ch }, @splat(r), pal.surface);
+                u.surface(b, .{ m, top + header_h, cw, ch }, u.d(18));
                 if (sec == .today and totals[s] == 0) {
                     const ey = top + header_h;
-                    t.drawCentered(b, .body_med, u.w / 2, ey + u.d(33), pal.ink, if (u.st.filter_tag == 0) "Nothing due today" else "Nothing here today");
-                    t.drawCentered(b, .small, u.w / 2, ey + u.d(55), pal.muted, "Tap + to add a reminder");
+                    t.drawCentered(b, .body_med, u.w / 2, ey + u.d(33), pal.ink, if (u.st.filter_tag == 0) "Nothing for today" else "Nothing in this list today");
+                    t.drawCentered(b, .small, u.w / 2, ey + u.d(55), pal.muted, "Tap + to add a task");
                 }
             }
             u.op(b, 1);
@@ -2104,7 +1790,7 @@ pub const Ui = struct {
                 const off = u.ghost.slide.get(now);
                 const k = std.math.clamp(1 + off / u.w, 0, 1);
                 u.op(b, k);
-                b.box(.{ m, gy, cw, row_h }, @splat(u.d(18)), color.mix(pal.surface, pal.danger, 0.85), clear, 0, true);
+                b.box(.{ m, gy, cw, row_h }, @splat(u.d(18)), color.mix(pal.surface, pal.accent[0], 0.85), clear, 0, true);
                 _ = t.drawFit(b, .body, m + u.d(56) + off, t.baselineFor(.body, gy + row_h / 2), pal.on_accent, u.ghost.title[0..u.ghost.title_len], cw - u.d(80));
                 u.op(b, 1);
                 b.clip = saved;
@@ -2139,20 +1825,19 @@ pub const Ui = struct {
             const is_last = shown[s] == totals[s] and visible_target;
             const settled = @abs(f.y.get(now) - f.y.target) < u.d(2);
             const corners: [4]f32 = .{
-                if (is_first) u.d(22) else 0, if (is_first) u.d(22) else 0,
-                if (is_last) u.d(22) else 0,  if (is_last) u.d(22) else 0,
+                if (is_first) u.d(18) else 0, if (is_first) u.d(18) else 0,
+                if (is_last) u.d(18) else 0,  if (is_last) u.d(18) else 0,
             };
             u.op(b, vis);
             if (!is_first and settled and vis > 0.99)
-                b.rect(.{ m + u.d(56), ry, cw - u.d(72), @max(1, u.d(0.6)) }, 0, color.alpha(pal.faint, 0.5), false);
+                b.rect(.{ m + u.d(58), ry, cw - u.d(58), u.hair() }, 0, pal.faint, false);
             u.taskRow(b, t, now, wall, i, m, ry, cw, row_h, corners, !settled, false);
             u.op(b, 1);
             if (visible_target) first_in[s] = false;
             if (vis > 0.6 and settled) {
                 u.addHit(.{ m, ry, cw, row_h }, .row, @intCast(i));
-                u.addHit(.{ m, ry, u.d(52), row_h }, .check, @intCast(i));
-                if (u.st.tasks[i].done == 0) u.addHit(.{ m + cw - u.d(86), ry, u.d(48), row_h }, .play, @intCast(i));
-                u.addHit(.{ m + cw - u.d(38), ry, u.d(38), row_h }, .grip, @intCast(i));
+                u.addHit(.{ m, ry, u.d(54), row_h }, .check, @intCast(i));
+                u.addHit(.{ m + cw - u.d(46), ry, u.d(46), row_h }, .grip, @intCast(i));
             }
         }
 
@@ -2164,17 +1849,14 @@ pub const Ui = struct {
             const land = y0 + f.y.target;
             b.rect(.{ m, land, cw, row_h }, u.d(18), color.alpha(u.accent, 0.07), true);
             b.line(m + u.d(16), land + u.d(1), m + cw - u.d(16), land + u.d(1), u.d(2.5), u.accent);
-            circle(b, m + u.d(12), land + u.d(1), u.d(4.5), u.accent);
-            circle(b, m + u.d(12), land + u.d(1), u.d(2), pal.surface);
             const ry = dr.y - dr.grab;
             f.y.set(ry - y0);
             u.liftedRow(b, t, now, wall, i, m, ry, cw, row_h, lift);
         };
 
-        y += u.d(4);
-        _ = t.draw(b, .small, m + u.d(2), y0 + y + u.d(14), pal.muted, "Hold for options \u{00B7} swipe to finish or delete");
-        y += u.d(26);
-        return y + (u.h - u.nav_top) + u.d(20);
+        t.drawCentered(b, .small, u.w / 2, y0 + y + u.d(14), pal.muted, "Tap a task for more. Drag the dots to reorder.");
+        // Room to scroll the last task clear of the add button.
+        return y + u.d(26 + 16 + fab_size + 12);
     }
 
     fn reorderStep(u: *Ui, dr: Drag, y0: f32, row_h: f32, now: u64, wall: i64) void {
@@ -2201,30 +1883,6 @@ pub const Ui = struct {
         u.feel(.detent);
     }
 
-    fn clearPill(u: *Ui, b: *Batch, t: *const Text, now: u64, y: f32, right: f32) void {
-        const pal = &u.pal;
-        const label = "Hold to clear";
-        const pw = t.width(.tiny, label) + u.d(24);
-        const ph = u.d(28);
-        const x = right - pw;
-        var fill = std.math.clamp(u.hold_fill[1].get(now), 0, 1);
-        if (u.holding) |hd| if (hd.id == .clear_done and !hd.done) {
-            fill = holdEase(@as(f32, @floatFromInt(now -| hd.t0)) / @as(f32, @floatFromInt(intent.hold_ns)));
-        };
-        b.scaleAbout(u.pressScale(.clear_done, 0, now, 0.05), x + pw / 2, y + ph / 2);
-        b.box(.{ x, y, pw, ph }, @splat(ph / 2), color.alpha(pal.ink, 0.06), color.alpha(pal.faint, 0.7 * (1 - u.fk)), u.d(1), true);
-        if (fill > 0.003) {
-            const saved = b.clip;
-            b.clip = .{ @max(saved[0], x), saved[1], @min(saved[2], x + pw * fill), saved[3] };
-            b.rect(.{ x, y, pw, ph }, ph / 2, color.alpha(pal.danger, 0.9), true);
-            b.clip = saved;
-        }
-        const ink = if (fill > 0.5) pal.on_accent else pal.muted;
-        _ = t.draw(b, .tiny, x + u.d(12), t.baselineFor(.tiny, y + ph / 2), ink, label);
-        u.reset(b);
-        u.addHit(.{ x - u.d(6), y - u.d(8), pw + u.d(12), ph + u.d(16) }, .clear_done, 0);
-    }
-
     /// One reminder: priority checkbox, title, due pill, list and pips, focus button and grip.
     fn taskRow(u: *Ui, b: *Batch, t: *const Text, now: u64, wall: i64, i: usize, x: f32, y: f32, w: f32, h: f32, corners: [4]f32, floating: bool, lifted: bool) void {
         const pal = &u.pal;
@@ -2239,147 +1897,95 @@ pub const Ui = struct {
         // What a swipe will do, revealed underneath.
         if (off > 0.5) {
             const k = std.math.clamp(off / thresh, 0, 1);
-            const bgc = color.mix(pal.sunken, pal.accent[1], 0.35 + 0.65 * k);
-            b.box(.{ x, y, off + u.d(26), h }, .{ corners[0], 0, 0, corners[3] }, bgc, clear, 0, true);
-            const ix = x + u.d(30);
+            b.box(.{ x, y, off + u.d(26), h }, .{ corners[0], 0, 0, corners[3] }, color.mix(pal.sunken, pal.accent[1], 0.35 + 0.65 * k), clear, 0, true);
             const ink = color.mix(pal.muted, pal.on_accent, k);
-            t.drawIconScaled(b, .check, ix, cy, 0.9 + 0.25 * k, ink);
-            _ = t.draw(b, .label, ix + u.d(18), t.baselineFor(.label, cy), ink, if (tk.done == 1) "Reopen" else "Complete");
+            t.drawIcon(b, .check, x + u.d(30), cy, ink);
+            _ = t.draw(b, .label, x + u.d(48), t.baselineFor(.label, cy), ink, if (tk.done == 1) "Not done" else "Done");
         } else if (off < -0.5) {
             const k = std.math.clamp(-off / thresh, 0, 1);
-            const bgc = color.mix(pal.sunken, pal.danger, 0.35 + 0.65 * k);
-            b.box(.{ x + w + off - u.d(26), y, -off + u.d(26), h }, .{ 0, corners[1], corners[2], 0 }, bgc, clear, 0, true);
-            const ink = color.mix(pal.muted, if (u.dk > 0.5) pal.inverse_ink else pal.on_accent, k);
-            const lw = t.width(.label, "Delete");
-            const lx = x + w - u.d(22) - lw;
+            b.box(.{ x + w + off - u.d(26), y, -off + u.d(26), h }, .{ 0, corners[1], corners[2], 0 }, color.mix(pal.sunken, pal.accent[0], 0.35 + 0.65 * k), clear, 0, true);
+            const ink = color.mix(pal.muted, pal.on_accent, k);
+            const lx = x + w - u.d(22) - t.width(.label, "Delete");
             _ = t.draw(b, .label, lx, t.baselineFor(.label, cy), ink, "Delete");
             t.drawIcon(b, .trash, lx - u.d(18), cy, ink);
         }
 
-        // Pressing in toward the long press (after a short delay, so taps never flash).
-        var press: f32 = 0;
-        if (u.gesture) |g| if (g.kind == .pending and g.hit.id == .row and g.slot == slot and !g.caught) {
-            const el = now -| g.t0;
-            if (el > intent.press_delay_ns) press = std.math.clamp(@as(f32, @floatFromInt(el - intent.press_delay_ns)) / @as(f32, @floatFromInt(intent.long_press_ns - intent.press_delay_ns)), 0, 1);
-        };
         b.dx = u.base_dx + off;
-        if (press > 0) b.scaleAbout(1 - 0.035 * press, x + w / 2, cy);
         const now_k = std.math.clamp(f.now_t.get(now), 0, 1);
-        if (@abs(off) > 0.5 or now_k > 0.01 or floating or press > 0) {
-            const base = color.mix(pal.surface, color.mix(pal.surface, u.accent, 0.1), now_k);
-            const sr = if (floating or press > 0) u.d(18) else u.d(16) * std.math.clamp(@abs(off) / u.d(24), 0, 1);
+        const press = if (lifted) 0 else u.pressK(.{ .id = .row, .idx = @intCast(i) }, now);
+        if (@abs(off) > 0.5 or (floating and !lifted)) {
+            const sr = if (floating) u.d(16) else u.d(16) * std.math.clamp(@abs(off) / u.d(24), 0, 1);
             const rr: [4]f32 = .{ @max(corners[0], sr), @max(corners[1], sr), @max(corners[2], sr), @max(corners[3], sr) };
-            if (floating and !lifted) b.shadow(.{ x + u.d(4), y + u.d(4), w - u.d(8), h }, u.d(18), u.d(8), color.alpha(pal.shadow, 0.12 + 0.2 * u.dk));
-            if (u.fk > 0.002 and @abs(off) < 0.5 and !floating and press == 0) {
-                // On glass, the "now" tint is a wash over the pane.
-                b.box(.{ x, y, w, h }, rr, color.alpha(u.accent, 0.13 * now_k), clear, 0, true);
-            } else {
-                u.card(b, .{ x, y, w, h }, rr, base);
-                if (u.fk > 0.002) b.box(.{ x, y, w, h }, rr, color.alpha(u.accent, 0.13 * now_k), clear, 0, true);
-            }
-            if (press > 0) b.box(.{ x, y, w, h }, rr, color.alpha(pal.ink, 0.05 * press), clear, 0, true);
+            b.box(.{ x, y, w, h }, rr, pal.surface, clear, 0, true);
         }
-        if (now_k > 0.01) b.rect(.{ x + u.d(4), y + u.d(18), u.d(3.5) * now_k, h - u.d(36) }, u.d(2), u.accent, false);
+        if (press > 0.01) b.box(.{ x, y, w, h }, corners, color.alpha(pal.ink, 0.06 * press), clear, 0, true);
 
-        // Priority checkbox.
+        // The check, its ring in the priority's colour.
         const dk = std.math.clamp(f.done_t.get(now), -0.1, 1.25);
         const dkc = std.math.clamp(dk, 0, 1);
-        const ccx = x + u.d(30);
-        const ccy = y + u.d(25);
-        const cr = u.d(11);
-        const pk = u.prioColor(tk.priority);
-        const ring_k = if (tk.priority == .none) color.mix(pal.faint, pal.muted, 0.4) else pk;
-        const cs = (1 - 0.15 * u.pressK(.{ .id = .check, .idx = @intCast(i) }, now)) * (1 + 0.12 * @max(dk - dkc, 0) * 4);
-        b.box(.{ ccx - cr * cs, ccy - cr * cs, cr * 2 * cs, cr * 2 * cs }, @splat(cr * cs), color.alpha(if (tk.priority == .none) pal.muted else pk, dkc), color.alpha(ring_k, 1), u.d(2), false);
-        if (tk.priority != .none and dkc < 0.99) b.box(.{ ccx - cr, ccy - cr, cr * 2, cr * 2 }, @splat(cr), color.alpha(pk, 0.1 * (1 - dkc)), clear, 0, false);
+        const ccx = @round(x + u.d(30));
+        const cr = @round(u.d(12) * (1 - 0.12 * u.pressK(.{ .id = .check, .idx = @intCast(i) }, now)));
+        const ring_k = if (tk.priority == .none) pal.outline else u.prioColor(tk.priority);
+        b.box(.{ ccx - cr, @round(cy) - cr, cr * 2, cr * 2 }, @splat(cr), color.alpha(pal.muted, dkc), color.mix(ring_k, pal.muted, dkc), u.d(2), false);
         if (dkc > 0.02) {
             const saved = b.opacity;
             b.opacity = saved * dkc;
-            t.drawIconScaled(b, .check, ccx, ccy, 0.72 + 0.34 * dk, pal.on_accent);
+            t.drawIconScaled(b, .check, ccx, @round(cy), 0.72 + 0.28 * dk, pal.bg);
             b.opacity = saved;
         }
 
-        // Title, struck through as it gets done.
-        const tx = x + u.d(56);
-        const room = w - u.d(56) - u.d(96);
-        const ink = color.mix(pal.ink, pal.muted, dkc);
-        const base_y = y + u.d(31);
-        const tw = t.drawFit(b, if (now_k > 0.5) .body_med else .body, tx, base_y, ink, tk.name(), room);
-        if (dkc > 0.01) b.rect(.{ tx, base_y - u.d(5), tw * dkc, @max(1.5, u.d(1.3)) }, u.d(0.7), color.alpha(pal.muted, 0.9), false);
+        // The task, struck through as it gets done.
+        const tx = x + u.d(58);
+        var right = x + w - u.d(44);
+        if (now_k > 0.01) {
+            // The one that focus sessions count towards.
+            const label = "In focus";
+            const pw = t.width(.tiny, label) + u.d(18);
+            right -= pw + u.d(4);
+            const saved = b.opacity;
+            b.opacity = saved * now_k;
+            b.rect(.{ right + u.d(4), cy - u.d(12), pw, u.d(24) }, u.d(8), color.alpha(u.accent, 0.16), true);
+            _ = t.draw(b, .tiny, right + u.d(13), t.baselineFor(.tiny, cy), color.mix(u.accent, pal.ink, 0.45), label);
+            b.opacity = saved;
+        }
+        const base_y = y + u.d(29);
+        const tw = t.drawFit(b, .body, tx, base_y, color.mix(pal.ink, pal.muted, dkc), tk.name(), right - tx - u.d(8));
+        if (dkc > 0.01) b.rect(.{ tx, base_y - u.d(5.5), tw * dkc, @max(1.5, u.d(1.2)) }, u.d(0.7), pal.muted, false);
 
-        // Second line: due pill, list, sessions.
+        // In words: when, how important, which list.
+        const my = y + u.d(49);
         var mx = tx;
-        const my = y + u.d(51);
         var db: [32]u8 = undefined;
         const due = intent.dueLabel(&db, tk.due_ms, wall, u.tz);
-        {
-            const pill_bg: Color, const pill_ink: Color = if (tk.done == 1)
-                .{ color.alpha(pal.ink, 0.05), pal.muted }
-            else switch (due.kind) {
-                .overdue => .{ color.alpha(pal.danger, 0.14), color.mix(pal.danger, pal.ink, 0.15) },
-                .soon => .{ color.alpha(u.accent, 0.14), color.mix(u.accent, pal.ink, 0.2) },
-                .today => .{ color.alpha(pal.ink, 0.07), pal.ink },
-                .later => .{ color.alpha(pal.ink, 0.05), pal.muted },
-                .anytime => .{ clear, pal.muted },
-            };
-            const pw = t.width(.tiny, due.text);
-            if (due.kind != .anytime or tk.done == 1) {
-                b.rect(.{ mx - u.d(1), my - u.d(10.5), pw + u.d(27), u.d(21) }, u.d(10.5), pill_bg, true);
-                t.drawIcon(b, .mini_clock, mx + u.d(9), my, pill_ink);
-                _ = t.draw(b, .tiny, mx + u.d(18), t.baselineFor(.tiny, my) - u.d(0.4), pill_ink, due.text);
-                mx += pw + u.d(34);
-            } else {
-                _ = t.draw(b, .tiny, mx, t.baselineFor(.tiny, my) - u.d(0.4), pill_ink, due.text);
-                mx += pw + u.d(12);
-            }
+        if (due.kind != .anytime and tk.done == 0) {
+            mx += t.draw(b, .small, mx, my, switch (due.kind) {
+                .overdue => pal.danger,
+                .soon, .today => pal.ink,
+                else => pal.muted,
+            }, due.text);
+            mx += t.draw(b, .small, mx, my, pal.muted, " \u{00B7} ");
         }
-        circle(b, mx + u.d(3), my, u.d(3.2), u.tagColor(tk.tag));
-        const tag_w = t.draw(b, .tiny, mx + u.d(10), t.baselineFor(.tiny, my), pal.muted, tag_names[@backingInt(tk.tag)]);
-        mx += tag_w + u.d(20);
-        if (tk.est > 0 and mx + u.d(40) < x + w - u.d(96)) {
-            for (0..tk.est) |k| {
-                const pxk = mx + @as(f32, @floatFromInt(k)) * u.d(9);
-                if (k < tk.sessions) circle(b, pxk, my, u.d(3), u.accent) else ring(b, pxk, my, u.d(3), u.d(1.1), pal.faint);
-            }
+        if (tk.priority != .none and tk.done == 0) {
+            mx += t.draw(b, .small, mx, my, pal.muted, prio_names[@backingInt(tk.priority)]);
+            mx += t.draw(b, .small, mx, my, pal.muted, " \u{00B7} ");
         }
+        _ = t.draw(b, .small, mx, my, pal.muted, tag_names[@backingInt(tk.tag)]);
 
-        // Focus on it now (not once it is done: it fades out as the row is checked).
-        const px = x + w - u.d(62);
-        const is_current = u.st.current == @as(i8, @intCast(i));
-        const ps = 1 - 0.1 * u.pressK(.{ .id = .play, .idx = @intCast(i) }, now);
-        const pr = u.d(17) * ps;
-        const live = 1 - std.math.clamp(f.done_t.get(now), 0, 1);
-        if (live > 0.01) {
-            const saved = b.opacity;
-            b.opacity = saved * live;
-            circle(b, px, cy, pr, if (is_current) u.accent else color.alpha(pal.ink, 0.07));
-            t.drawIconScaled(b, .play, px, cy, 0.88 * ps, if (is_current) pal.on_accent else pal.ink);
-            b.opacity = saved;
-        }
-
-        // Optically balanced 2×3 grip dots.
-        const gx = x + w - u.d(22);
-        t.drawIcon(b, .grip, gx, cy, color.alpha(pal.muted, 0.72));
+        t.drawIcon(b, .grip, x + w - u.d(22), cy, pal.outline);
         u.reset(b);
     }
 
     fn liftedRow(u: *Ui, b: *Batch, t: *const Text, now: u64, wall: i64, i: usize, x: f32, y: f32, w: f32, h: f32, lift: f32) void {
         const pal = &u.pal;
-        const sc = 1 + 0.03 * lift;
+        const sc = 1 + 0.02 * lift;
         b.scaleAbout(sc, x + w / 2, y + h / 2);
-        // Under the opaque card: only the bands around it are shaded.
-        const cover: [4]f32 = .{ x, y, w, h };
-        b.shadowUnder(.{ x + u.d(6), y + u.d(12), w - u.d(12), h }, u.d(18), u.d(18), color.alpha(pal.shadow, (0.22 + 0.25 * u.dk) * std.math.clamp(lift, 0, 1)), cover, u.d(18));
-        b.shadowUnder(.{ x + u.d(2), y + u.d(3), w - u.d(4), h }, u.d(18), u.d(4), color.alpha(pal.shadow, 0.1 * std.math.clamp(lift, 0, 1)), cover, u.d(18));
+        const r = u.d(18);
+        if (u.dk < 0.99) b.shadowUnder(.{ x + u.d(6), y + u.d(10), w - u.d(12), h }, r, u.d(12), color.alpha(pal.shadow, 0.2 * (1 - u.dk) * std.math.clamp(lift, 0, 1)), .{ x, y, w, h }, r);
+        b.box(.{ x, y, w, h }, @splat(r), pal.raised, pal.outline, u.hair(), true);
         const saved_dx = u.base_dx;
         u.base_dx = b.dx;
-        // An opaque card under it, so it reads above the backdrop in every theme.
-        const base = color.mix(pal.surface, pal.bg, 0.0);
-        b.rect(.{ x, y, w, h }, u.d(18), if (u.fk > 0.002) color.mix(base, pal.inverse, 0.08) else base, true);
-        u.taskRow(b, t, now, wall, i, x, y, w, h, @splat(u.d(18)), true, true);
+        u.taskRow(b, t, now, wall, i, x, y, w, h, @splat(r), true, true);
         u.base_dx = saved_dx;
-        b.scaleAbout(sc, x + w / 2, y + h / 2);
-        b.box(.{ x, y, w, h }, @splat(u.d(18)), clear, color.alpha(color.mix(pal.faint, pal.glass_rim, u.fk), 0.7), u.d(1), true);
         u.reset(b);
     }
 
@@ -2388,71 +1994,44 @@ pub const Ui = struct {
 
     fn navBar(u: *Ui, b: *Batch, t: *const Text, now: u64, wall: i64, tab_k: f32) void {
         const pal = &u.pal;
-        const nh = u.d(60);
-        const pw = u.d(236);
-        const fab = u.d(60);
-        const gap = u.d(12);
-        const fk_fab = std.math.clamp(u.fab_t.get(now), -0.1, 1.3);
-        const fab_on = std.math.clamp(fk_fab, 0, 1);
-        const cx_focus = (u.w - pw) / 2;
-        const cx_tasks = (u.w - (pw + gap + fab)) / 2;
-        const px = cx_focus + (cx_tasks - cx_focus) * fab_on;
-        const py = u.nav_top;
-        b.shadowUnder(.{ px + u.d(8), py + u.d(10), pw - u.d(16), nh }, nh / 2, u.d(16), color.alpha(pal.shadow, 0.16 + 0.22 * u.dk), .{ px, py, pw, nh }, nh / 2);
-        u.pane(b, .{ px, py, pw, nh }, nh / 2);
-        // The active tab's capsule slides across.
-        const seg = (pw - u.d(10)) / 2;
+        const y = u.nav_top;
+        const seg = u.w / 2;
+        b.rect(.{ 0, y, u.w, u.h - y }, 0, pal.bg, false);
+        b.rect(.{ 0, y, u.w, u.hair() }, 0, pal.faint, false);
+        // A short bar on the edge, over the tab being shown.
         const k = std.math.clamp(tab_k, -0.05, 1.05);
-        const hx = px + u.d(5) + k * seg;
-        b.rect(.{ hx, py + u.d(5), seg, nh - u.d(10) }, (nh - u.d(10)) / 2, color.alpha(pal.ink, 0.09 + 0.03 * u.fk), true);
-        inline for (.{ Hit.nav_focus, Hit.nav_tasks }, 0..) |id, i| {
+        const mark = @round(u.d(32));
+        b.rect(.{ (k + 0.5) * seg - mark / 2, y, mark, @round(u.d(3)) }, u.d(1.5), u.accent, false);
+        inline for (.{ Hit.nav_focus, Hit.nav_tasks }, .{ .clock, .tasks }, 0..) |id, icon, i| {
             const fi: f32 = @floatFromInt(i);
-            const sx = px + u.d(5) + fi * seg;
-            const mid = sx + seg / 2;
-            const on = 1 - std.math.clamp(@abs(k - fi), 0, 1);
-            const ink = color.mix(pal.muted, pal.ink, on);
-            const ic = color.mix(pal.muted, u.accent, on);
-            b.scaleAbout(u.pressScale(id, 0, now, 0.07), mid, py + nh / 2);
+            const mid = @round((fi + 0.5) * seg);
+            const ink = color.mix(pal.muted, pal.ink, 1 - std.math.clamp(@abs(k - fi), 0, 1));
+            b.scaleAbout(u.pressScale(id, 0, now, 0.07), mid, y + u.d(32));
             var lb: [16]u8 = undefined;
             const label: []const u8 = if (i == 0)
                 (if (u.st.run != .idle) clockText(&lb, u.st.remainingMs(wall)) else "Focus")
             else
                 "Tasks";
-            const style: Style = if (i == 0 and u.st.run != .idle) .button else .label;
-            const lw = t.width(style, label);
-            var badge_w: f32 = 0;
-            var nb: [8]u8 = undefined;
-            const active = u.st.activeCount();
-            const ns = std.fmt.bufPrint(&nb, "{d}", .{active}) catch "";
-            if (i == 1 and active > 0) badge_w = @max(t.width(.tiny, ns) + u.d(10), u.d(20)) + u.d(6);
-            const total = u.d(19) + u.d(7) + lw + badge_w;
-            const x0 = mid - total / 2;
-            const icy = py + nh / 2;
-            t.drawIcon(b, if (i == 0) .clock else .tasks, x0 + u.d(9.5), icy, ic);
-            _ = t.draw(b, style, x0 + u.d(26), t.baselineFor(style, icy), ink, label);
-            if (badge_w > 0) {
-                const bx = x0 + u.d(26) + lw + u.d(6);
-                const bw = badge_w - u.d(6);
-                b.rect(.{ bx, icy - u.d(10), bw, u.d(20) }, u.d(10), u.accent, true);
-                t.drawCentered(b, .tiny, bx + bw / 2, t.baselineFor(.tiny, icy) - u.d(0.4), pal.on_accent, ns);
-            }
+            t.drawIcon(b, icon, mid, @round(y + u.d(24)), ink);
+            t.drawCentered(b, .label, mid, t.baselineFor(.label, y + u.d(47)), ink, label);
             b.resetTransform();
-            u.addHit(.{ sx, py, seg, nh }, id, 0);
+            u.addHit(.{ fi * seg, y, seg, u.h - y }, id, 0);
         }
 
-        // The add button, on the Tasks tab.
-        if (fab_on > 0.01) {
-            const fx0 = px + pw + gap;
-            const fcy = py + nh / 2;
-            const s = @max(fk_fab, 0) * (1 - 0.08 * u.pressK(.{ .id = .fab }, now));
-            b.opacity = fab_on;
-            b.scaleAbout(s, fx0 + fab / 2, fcy);
-            b.shadowUnder(.{ fx0 + u.d(6), py + u.d(10), fab - u.d(12), fab }, fab / 2, u.d(14), color.alpha(u.accent, 0.35 * (1 - 0.5 * u.dk)), .{ fx0, py, fab, fab }, fab / 2);
-            b.rect(.{ fx0, py, fab, fab }, fab / 2, u.accent, true);
-            t.drawIcon(b, .plus, fx0 + fab / 2, fcy, pal.on_accent);
+        // Add a task: where the thumb is, only where tasks are.
+        const fk = std.math.clamp(u.fab_t.get(now), 0, 1.2);
+        if (fk > 0.01) {
+            const size = u.d(fab_size);
+            const x = @round(u.w - u.d(margin) - size);
+            const fy = @round(y - u.d(16) - size);
+            const s = (0.7 + 0.3 * fk) * u.pressScale(.fab, 0, now, 0.07);
+            b.opacity = std.math.clamp(fk, 0, 1);
+            b.scaleAbout(s, x + size / 2, fy + size / 2);
+            b.rect(.{ x, fy, size, size }, u.d(18), u.accent, true);
+            t.drawIcon(b, .plus, x + size / 2, fy + size / 2, pal.on_accent);
             b.resetTransform();
             b.opacity = 1;
-            if (u.st.tab == .tasks) u.addHit(.{ fx0 - u.d(4), py - u.d(4), fab + u.d(8), fab + u.d(8) }, .fab, 0);
+            if (u.st.tab == .tasks) u.addHit(.{ x - u.d(4), fy - u.d(4), size + u.d(8), size + u.d(8) }, .fab, 0);
         }
     }
 
@@ -2460,23 +2039,22 @@ pub const Ui = struct {
         const show = u.toast.show.get(now);
         if (show < 0.002 and u.toast.show.target == 0) return;
         const pal = &u.pal;
-        const m = u.d(16);
-        const th = u.d(54);
-        const y = u.nav_top - u.d(12) - th + (1 - show) * u.d(40);
+        const m = u.d(margin);
+        const h = u.d(52);
+        // Beside the add button, never over it.
+        const w = u.w - 2 * m - u.d(fab_size + 12) * std.math.clamp(u.fab_t.get(now), 0, 1);
+        const y = @round(u.nav_top - u.d(18) - h + (1 - show) * u.d(24));
         b.opacity = std.math.clamp(show * 1.5, 0, 1);
-        b.shadowUnder(.{ m + u.d(6), y + u.d(10), u.w - 2 * m - u.d(12), th }, th / 2, u.d(16), color.alpha(pal.shadow, 0.3), .{ m, y, u.w - 2 * m, th }, th / 2);
-        b.rect(.{ m, y, u.w - 2 * m, th }, th / 2, pal.inverse, true);
-        const undo_w: f32 = if (u.toast.undo) u.d(84) else 0;
-        _ = t.drawFit(b, .body, m + u.d(22), t.baselineFor(.body, y + th / 2), pal.inverse_ink, u.toast.msg[0..u.toast.len], u.w - 2 * m - u.d(40) - undo_w);
-        u.addHit(.{ m, y, u.w - 2 * m, th }, .toast, 0);
+        b.rect(crisp(.{ m, y, w, h }), u.d(16), pal.inverse, true);
+        const undo_w: f32 = if (u.toast.undo) u.d(76) else 0;
+        _ = t.drawFit(b, .label, m + u.d(18), t.baselineFor(.label, y + h / 2), pal.inverse_ink, u.toast.msg[0..u.toast.len], w - u.d(30) - undo_w);
+        u.addHit(.{ m, y, w, h }, .toast, 0);
         if (u.toast.undo) {
-            const opp = theme.mix(&theme.dark, &theme.light, u.dk);
-            const k = u.mixAccent(&opp, now);
-            const ux = u.w - m - undo_w;
+            const ux = m + w - undo_w;
             const p = u.pressK(.{ .id = .undo }, now);
-            if (p > 0.001) b.rect(.{ ux + u.d(6), y + u.d(8), undo_w - u.d(14), th - u.d(16) }, (th - u.d(16)) / 2, color.alpha(pal.inverse_ink, 0.12 * p), true);
-            t.drawCentered(b, .button, ux + undo_w / 2 - u.d(4), t.baselineFor(.button, y + th / 2), k, "Undo");
-            u.addHit(.{ ux, y, undo_w, th }, .undo, 0);
+            if (p > 0.001) b.rect(.{ ux + u.d(4), y + u.d(6), undo_w - u.d(10), h - u.d(12) }, u.d(12), color.alpha(pal.inverse_ink, 0.12 * p), true);
+            t.drawCentered(b, .button, ux + undo_w / 2 - u.d(2), t.baselineFor(.button, y + h / 2), pal.inverse_ink, "Undo");
+            u.addHit(.{ ux, y, undo_w, h }, .undo, 0);
         }
         b.opacity = 1;
     }
@@ -2488,42 +2066,24 @@ pub const Ui = struct {
         const tk = &u.st.tasks[i];
         const pal = &u.pal;
         const m = u.d(12);
-        const bh = u.d(124);
+        const bh = u.d(132);
         const bw = u.w - 2 * m;
-        const y = u.top + u.d(6) - (1 - show) * (bh + u.top + u.d(12));
+        const y = @round(u.top + u.d(6) - (1 - show) * (bh + u.top + u.d(12)));
         b.opacity = std.math.clamp(show * 1.4, 0, 1);
-        b.shadowUnder(.{ m + u.d(8), y + u.d(12), bw - u.d(16), bh }, u.d(28), u.d(20), color.alpha(pal.shadow, 0.28 + 0.2 * u.dk), .{ m, y, bw, bh }, u.d(28));
-        u.pane(b, .{ m, y, bw, bh }, u.d(28));
+        u.float(b, .{ m, y, bw, bh }, u.d(22));
         u.addHit(.{ m, y, bw, bh }, .banner, 0);
-        // Bell.
-        const ix = m + u.d(34);
-        const iy = y + u.d(36);
-        circle(b, ix, iy, u.d(18), u.accent);
-        t.drawIcon(b, .bell, ix, iy, pal.on_accent);
-        const tx = ix + u.d(30);
+        t.drawIcon(b, .bell, m + u.d(30), y + u.d(36), u.accent);
+        const tx = m + u.d(54);
+        _ = t.drawFit(b, .body_med, tx, y + u.d(33), pal.ink, tk.name(), bw - u.d(72));
         var db: [32]u8 = undefined;
         const due = intent.dueLabel(&db, tk.due_ms, wall + 1, u.tz);
-        var hb: [48]u8 = undefined;
-        const head = std.fmt.bufPrint(&hb, "REMINDER \u{00B7} {s}", .{if (due.kind == .overdue) "NOW" else "SOON"}) catch "REMINDER";
-        _ = t.draw(b, .caps, tx, y + u.d(29), u.accent, head);
-        _ = t.drawFit(b, .body_med, tx, y + u.d(52), pal.ink, tk.name(), bw - (tx - m) - u.d(18));
-        // Actions.
-        const by = y + bh - u.d(52);
-        const bhh = u.d(38);
-        const done_w = u.d(96);
-        const snooze_w = u.d(96);
-        const dx0 = m + bw - u.d(14) - done_w;
-        const sx0 = dx0 - u.d(10) - snooze_w;
-        b.scaleAbout(u.pressScale(.banner_snooze, 0, now, 0.06), sx0 + snooze_w / 2, by + bhh / 2);
-        b.box(.{ sx0, by, snooze_w, bhh }, @splat(bhh / 2), color.alpha(pal.ink, 0.08), clear, 0, true);
-        t.drawCentered(b, .label, sx0 + snooze_w / 2, t.baselineFor(.label, by + bhh / 2), pal.ink, "+15 min");
-        b.resetTransform();
-        b.scaleAbout(u.pressScale(.banner_done, 0, now, 0.06), dx0 + done_w / 2, by + bhh / 2);
-        b.rect(.{ dx0, by, done_w, bhh }, bhh / 2, u.accent, true);
-        t.drawCentered(b, .label, dx0 + done_w / 2, t.baselineFor(.label, by + bhh / 2), pal.on_accent, "Done");
-        b.resetTransform();
-        u.addHit(.{ sx0, by - u.d(4), snooze_w, bhh + u.d(8) }, .banner_snooze, 0);
-        u.addHit(.{ dx0, by - u.d(4), done_w, bhh + u.d(8) }, .banner_done, 0);
+        _ = t.draw(b, .small, tx, y + u.d(54), pal.muted, if (due.kind == .overdue) "Reminder \u{00B7} now" else "Reminder \u{00B7} soon");
+        const g = u.d(8);
+        const x0 = m + u.d(14);
+        const w = (bw - u.d(28) - g) / 2;
+        const by = y + bh - u.d(14 + 44);
+        u.option(b, t, .{ x0, by, w, u.d(44) }, "In 15 min", false, .banner_snooze, 0, now);
+        u.option(b, t, .{ x0 + w + g, by, w, u.d(44) }, "Done", true, .banner_done, 0, now);
         b.opacity = 1;
     }
 
@@ -2536,12 +2096,11 @@ pub const Ui = struct {
         const y = u.top + u.d(56);
         b.opacity = std.math.clamp(k, 0, 1);
         b.scaleAbout(0.92 + 0.08 * k, x + pw - u.d(40), y);
-        b.shadowUnder(.{ x + u.d(6), y + u.d(10), pw - u.d(12), ph }, u.d(24), u.d(14), color.alpha(pal.shadow, 0.3 + 0.15 * u.dk), .{ x, y, pw, ph }, u.d(24));
-        u.pane(b, .{ x, y, pw, ph }, u.d(24));
+        u.float(b, .{ x, y, pw, ph }, u.d(18));
         const ink = pal.ink;
         const dim = pal.muted;
         const px = x + u.d(18);
-        _ = t.draw(b, .caps, px, y + u.d(28), dim, "FRAME PERFORMANCE");
+        _ = t.draw(b, .tiny, px, y + u.d(28), dim, "Frame times");
 
         // Hold: draw every frame at the display's own rate to see the steady-state cost.
         const sw_w = u.d(40);
@@ -2552,7 +2111,7 @@ pub const Ui = struct {
         const on_col = color.mix(color.alpha(ink, 0.2), u.accent, std.math.clamp(hk, 0, 1));
         b.rect(.{ sx, sy, sw_w, sw_h }, sw_h / 2, on_col, true);
         const kx = sx + u.d(3) + hk * (sw_w - sw_h);
-        circle(b, kx + (sw_h - u.d(6)) / 2, sy + sw_h / 2, (sw_h - u.d(6)) / 2, color.mix(pal.surface, pal.inverse_ink, u.dk * 0.0));
+        circle(b, kx + (sw_h - u.d(6)) / 2, sy + sw_h / 2, (sw_h - u.d(6)) / 2, pal.surface);
         var hzb: [24]u8 = undefined;
         const hz_label = std.fmt.bufPrint(&hzb, "Hold {d:.0} Hz", .{u.target_hz}) catch "Hold";
         _ = t.draw(b, .tiny, sx - u.d(8) - t.width(.tiny, hz_label), t.baselineFor(.tiny, sy + sw_h / 2), dim, hz_label);
@@ -2566,7 +2125,7 @@ pub const Ui = struct {
         const col_w = (pw - u.d(36)) / 3;
         const rows_y = y + u.d(78);
         const fps_s = if (fps < 1) "idle" else std.fmt.bufPrint(&buf, "{d:.0}", .{fps}) catch "";
-        _ = t.draw(b, .stat, px - u.d(1), rows_y, ink, fps_s);
+        _ = t.draw(b, .headline, px - u.d(1), rows_y, ink, fps_s);
         _ = t.draw(b, .tiny, px, rows_y + u.d(18), dim, if (fps < 1) "0% at rest" else "frames / s");
         var b2: [32]u8 = undefined;
         _ = t.draw(b, .body_med, px + col_w, rows_y - u.d(10), ink, std.fmt.bufPrint(&b2, "{d:.2} ms", .{cpu.median / 1000}) catch "");
@@ -2614,120 +2173,73 @@ pub const Ui = struct {
         const pal = &u.pal;
         const k = std.math.clamp(u.menu.t.get(now), 0, 1.2);
         const kc = std.math.clamp(k, 0, 1);
-        // The backdrop: blurred and dimmed. It reaches full strength early in the motion
-        // (a quick dim, then the menu settles), which is also when the screen stops drawing
-        // what it hides.
-        const scrim_k = std.math.clamp(k * 1.6, 0, 1);
-        b.opacity = scrim_k;
-        const scrim_at = b.len;
-        b.scrim(.{ 0, 0, u.w, u.h }, color.alpha(pal.shadow, 0.18 + 0.2 * u.dk), null);
-        // At full strength the scrim hides everything under it: the screen skips drawing it.
-        if (scrim_k >= 1) b.hidden = scrim_at;
+        b.rect(.{ 0, 0, u.w, u.h }, 0, color.alpha(pal.scrim, pal.scrim[3] * kc), false);
         if (u.menu.open) u.addHit(.{ 0, 0, u.w, u.h }, .menu_scrim, 0);
-        b.opacity = 1;
-        // The reminder, lifted out of it.
-        if (u.indexOfSlot(u.menu.slot)) |i| {
-            const r = u.menu.anchor;
-            b.opacity = kc;
-            u.liftedRow(b, t, now, wall, i, r[0], r[1], r[2], r[3], kc);
-            b.opacity = 1;
-        }
-        // The menu blooms from the row's edge.
+        const i = u.indexOfSlot(u.menu.slot) orelse return;
+        // The task, over the dimmed list.
+        const r = u.menu.anchor;
+        b.opacity = kc;
+        u.liftedRow(b, t, now, wall, i, r[0], r[1], r[2], r[3], kc);
+
         const mw = u.menuWidth();
         const mh = u.menuHeight();
-        const ax = u.menu.x + u.d(24);
-        const ay = if (u.menu.below) u.menu.y else u.menu.y + mh;
-        b.opacity = std.math.clamp(k * 1.6, 0, 1);
-        b.scaleAbout(0.6 + 0.4 * k, ax, ay);
-        b.shadowUnder(.{ u.menu.x + u.d(8), u.menu.y + u.d(16), mw - u.d(16), mh }, u.d(26), u.d(24), color.alpha(pal.shadow, 0.3 + 0.2 * u.dk), .{ u.menu.x, u.menu.y, mw, mh }, u.d(26));
-        u.pane(b, .{ u.menu.x, u.menu.y, mw, mh }, u.d(26));
-        const ih = u.d(52);
+        b.scaleAbout(0.92 + 0.08 * k, u.menu.x + u.d(24), if (u.menu.below) u.menu.y else u.menu.y + mh);
+        u.float(b, .{ u.menu.x, u.menu.y, mw, mh }, u.d(18));
+        const ih = u.d(menu_item_h);
         const iy0 = u.menu.y + u.d(6);
         // The highlight glides between items.
         const ha = std.math.clamp(u.menu.hl_a.get(now), 0, 1);
-        if (ha > 0.01) {
-            const hy = iy0 + u.menu.hl.get(now) * ih;
-            b.rect(.{ u.menu.x + u.d(6), hy + u.d(2), mw - u.d(12), ih - u.d(4) }, u.d(16), color.alpha(pal.ink, 0.1 * ha), true);
-        }
-        for (menu_items, 0..) |label, j| {
+        if (ha > 0.01) b.rect(.{ u.menu.x + u.d(6), iy0 + u.menu.hl.get(now) * ih, mw - u.d(12), ih }, u.d(12), color.alpha(pal.ink, 0.08 * ha), true);
+        const tk = &u.st.tasks[i];
+        for (menu_items, 0..) |name, j| {
             const iy = iy0 + @as(f32, @floatFromInt(j)) * ih;
-            const danger = j == menu_items.len - 1;
-            const ink = if (danger) pal.danger else pal.ink;
-            if (j > 0) b.rect(.{ u.menu.x + u.d(18), iy, mw - u.d(36), @max(1, u.d(0.6)) }, 0, color.alpha(pal.faint, 0.6), false);
-            _ = t.draw(b, .body, u.menu.x + u.d(20), t.baselineFor(.body, iy + ih / 2), ink, label);
-            u.menuIcon(b, t, j, u.menu.x + mw - u.d(30), iy + ih / 2, ink);
+            const label = if (j == 0 and tk.done == 1) "Mark as not done" else name;
+            const by = t.baselineFor(.body, iy + ih / 2);
+            _ = t.draw(b, .body, u.menu.x + u.d(20), by, if (j == menu_items.len - 1) pal.danger else pal.ink, label);
+            if (j == menu_priority) {
+                const p = prio_names[@backingInt(tk.priority)];
+                _ = t.draw(b, .label, u.menu.x + mw - u.d(20) - t.width(.label, p), by, pal.muted, p);
+            }
             if (u.menu.open) u.addHit(.{ u.menu.x, iy, mw, ih }, .menu_item, @intCast(j));
         }
         b.opacity = 1;
         b.resetTransform();
     }
 
-    fn menuIcon(_: *const Ui, b: *Batch, t: *const Text, j: usize, cx: f32, cy: f32, k: Color) void {
-        const icon: text_mod.IconId = switch (j) {
-            0 => .play,
-            1 => .clock,
-            2 => .arrow_right,
-            3 => .flag,
-            else => .trash,
-        };
-        t.drawIcon(b, icon, cx, cy, k);
-    }
-
     fn sheetLayer(u: *Ui, b: *Batch, t: *const Text, now: u64) void {
         const pal = &u.pal;
-        const k = std.math.clamp(u.sheet_t.get(now), 0, 1.15);
-        const m = u.d(10);
-        const sw = u.w - 2 * m;
-        const pad = u.d(20);
-        const sh = u.d(438);
-        const floor_y = u.h - @max(u.ime + u.d(10), u.bottom + u.d(10));
-        const y = floor_y - sh + (1 - k) * (sh + u.d(60));
-        const sheet_a = std.math.clamp(k * 2, 0, 1);
+        const k = std.math.clamp(u.sheet_t.get(now), 0, 1.1);
+        const pad = u.d(margin);
+        const r = u.d(26);
+        const field_h = u.d(54);
+        const row_h = u.d(24 + 44 + 14);
+        const sh = u.d(58) + field_h + u.d(16) + 3 * row_h + u.d(6 + 56 + 14);
+        // On the keyboard, or on the bottom edge with room for the gesture bar.
+        const floor_y = u.h - @max(u.ime, u.bottom);
+        const y = @round(floor_y - sh + (1 - k) * (sh + u.d(40)));
 
-        // The scrim, with no pixels under the sheet once the sheet is opaque (its straight
-        // sided middle, a pixel in from its anti-aliased sides). Full strength early, as the menu's.
-        const scrim_k = std.math.clamp(k * 1.6, 0, 1);
-        b.opacity = scrim_k;
-        const scrim_at = b.len;
-        const reach = u.d(32) * 1.5287 + 1;
-        const hole: ?[4]f32 = if (sheet_a >= 1) .{ m + 1, y + reach, m + sw - 1, y + sh - reach } else null;
-        b.scrim(.{ 0, 0, u.w, u.h }, color.alpha(pal.shadow, 0.16 + 0.2 * u.dk), hole);
-        // At full strength the scrim hides everything under it: the screen skips drawing it.
-        if (scrim_k >= 1) b.hidden = scrim_at;
-        b.opacity = 1;
+        b.rect(.{ 0, 0, u.w, u.h }, 0, color.alpha(pal.scrim, pal.scrim[3] * std.math.clamp(k, 0, 1)), false);
         if (u.sheet_open) u.addHit(.{ 0, 0, u.w, u.h }, .sheet_scrim, 0);
+        // It runs on past the bottom of the screen, behind the keyboard.
+        const line = u.hair();
+        b.box(.{ -line, y, u.w + 2 * line, u.h - y + r + u.d(40) }, .{ r, r, 0, 0 }, pal.surface, pal.outline, line, true);
+        if (u.sheet_open) u.addHit(.{ 0, y, u.w, u.h - y }, .sheet, 0);
+        const inner = u.w - 2 * pad;
+        var cy = y;
 
-        b.opacity = sheet_a;
-        b.shadowUnder(.{ m + u.d(8), y + u.d(14), sw - u.d(16), sh }, u.d(32), u.d(26), color.alpha(pal.shadow, 0.3 + 0.2 * u.dk), .{ m, y, sw, sh }, u.d(32));
-        u.pane(b, .{ m, y, sw, sh }, u.d(32));
-        if (u.sheet_open) u.addHit(.{ m, y, sw, sh }, .sheet, 0);
-        const x0 = m + pad;
-        const inner = sw - 2 * pad;
-        var cy = y + pad;
-
-        // Title and close.
-        _ = t.draw(b, .headline, x0, cy + u.d(24), pal.ink, "New reminder");
-        {
-            const bx = m + sw - pad - u.d(18);
-            const by = cy + u.d(16);
-            const s = u.pressScale(.sheet_close, 0, now, 0.1);
-            b.scaleAbout(s, bx, by);
-            circle(b, bx, by, u.d(17), color.alpha(pal.ink, 0.08));
-            t.drawIcon(b, .close, bx, by, pal.muted);
-            b.resetTransform();
-            if (u.sheet_open) u.addHit(.{ bx - u.d(24), by - u.d(24), u.d(48), u.d(48) }, .sheet_close, 0);
-        }
-        cy += u.d(46);
+        _ = t.draw(b, .headline, pad, t.baselineFor(.headline, cy + u.d(32)), pal.ink, if (u.editing != null) "Edit task" else "New task");
+        t.drawIcon(b, .close, u.w - pad - u.d(9), cy + u.d(32), pal.muted);
+        if (u.sheet_open) u.addHit(.{ u.w - pad - u.d(38), cy + u.d(4), u.d(56), u.d(56) }, .sheet_close, 0);
+        cy += u.d(58);
 
         // The field, with a blinking caret.
         {
-            const fh = u.d(54);
-            b.box(.{ x0, cy, inner, fh }, @splat(u.d(16)), color.alpha(pal.ink, 0.06), color.alpha(u.accent, 0.8), u.d(1.5), true);
-            const by = t.baselineFor(.body, cy + fh / 2);
-            const fx0 = x0 + u.d(16);
+            b.box(crisp(.{ pad, cy, inner, field_h }), @splat(u.d(14)), pal.sunken, pal.outline, line, true);
+            const by = t.baselineFor(.body, cy + field_h / 2);
+            const fx0 = pad + u.d(16);
             var caret_x = fx0;
             if (u.field_len == 0) {
-                _ = t.draw(b, .body, fx0 + u.d(6), by, pal.muted, "What should Tempo remind you of?");
+                _ = t.draw(b, .body, fx0 + u.d(5), by, pal.muted, "What needs doing?");
             } else {
                 const s = u.field[0..u.field_len];
                 // Keep the end in view.
@@ -2736,84 +2248,65 @@ pub const Ui = struct {
                 caret_x = fx0 + t.draw(b, .body, fx0, by, pal.ink, s[start..]);
             }
             const blink = ((now -| u.caret_t0) / (530 * ms)) % 2 == 0;
-            if (blink and u.sheet_open) b.rect(.{ caret_x + u.d(1), cy + u.d(15), u.d(2), fh - u.d(30) }, u.d(1), u.accent, false);
-            if (u.sheet_open) u.addHit(.{ x0, cy, inner, fh }, .field, 0);
-            cy += fh + u.d(14);
+            if (blink and u.sheet_open) b.rect(crisp(.{ caret_x + u.d(1), cy + u.d(16), u.d(2), field_h - u.d(32) }), 0, u.accent, false);
+            if (u.sheet_open) u.addHit(.{ pad, cy, inner, field_h }, .field, 0);
+            cy += field_h + u.d(16);
         }
 
-        // Quick fills, wrapping.
-        {
-            var x = x0;
-            for (quick_fills, 0..) |q, i| {
-                const qw = t.width(.label, q) + u.d(28);
-                if (x + qw > x0 + inner) {
-                    x = x0;
-                    cy += u.d(44);
-                }
-                _ = u.chip(b, t, x, cy, q, null, 0, .quick_fill, @intCast(i), now);
-                x += qw + u.d(8);
+        const rows = .{
+            .{ "Remind me", due_names[0..], Hit.due_chip, u.due_pick },
+            .{ "Priority", prio_names[0..], Hit.prio_chip, @backingInt(u.prio_pick) },
+            .{ "List", tag_names[0..], Hit.tag_chip, @backingInt(u.tag_pick) },
+        };
+        inline for (rows) |row| {
+            _ = t.draw(b, .small, pad, cy + u.d(14), pal.muted, row[0]);
+            // A reminder already set for some other time, until a new one is picked.
+            if (row[2] == .due_chip and u.due_pick == due_keep) if (u.editing) |slot| if (u.indexOfSlot(slot)) |i| {
+                var db: [32]u8 = undefined;
+                const s = intent.dueLabel(&db, u.st.tasks[i].due_ms, u.wall, u.tz).text;
+                _ = t.draw(b, .small, u.w - pad - t.width(.small, s), cy + u.d(14), pal.ink, s);
+            };
+            const n: f32 = @floatFromInt(row[1].len);
+            const g = u.d(8);
+            const w = (inner - (n - 1) * g) / n;
+            for (row[1], 0..) |name, i| {
+                const x = pad + @as(f32, @floatFromInt(i)) * (w + g);
+                u.option(b, t, .{ x, cy + u.d(24), w, u.d(44) }, name, row[3] == i, row[2], @intCast(i), now);
             }
-            cy += u.d(36) + u.d(16);
+            cy += row_h;
         }
-        // When.
+
         {
-            var x = x0;
-            for (due_chips, 0..) |q, i| {
-                x += u.chip(b, t, x, cy, q, null, if (u.due_pick == i) 1 else 0, .due_chip, @intCast(i), now) + u.d(6);
-            }
-            cy += u.d(36) + u.d(10);
-        }
-        // Priority.
-        {
-            var x = x0;
-            for (prio_names, 0..) |q, i| {
-                const p: Priority = @fromBackingInt(@intCast(i));
-                x += u.chip(b, t, x, cy, q, u.prioColor(p), if (u.prio_pick == p) 1 else 0, .prio_chip, @intCast(i), now) + u.d(6);
-            }
-            cy += u.d(36) + u.d(10);
-        }
-        // List.
-        {
-            var x = x0;
-            for (tag_names, 0..) |q, i| {
-                const tg: Tag = @fromBackingInt(@intCast(i));
-                x += u.chip(b, t, x, cy, q, u.tagColor(tg), if (u.tag_pick == tg) 1 else 0, .tag_chip, @intCast(i), now) + u.d(6);
-            }
-            cy += u.d(36) + u.d(18);
-        }
-        // Add.
-        {
-            const bh = u.d(54);
+            cy += u.d(6);
+            const h = u.d(56);
             const ok = std.mem.trim(u8, u.field[0..u.field_len], " ").len > 0;
-            b.scaleAbout(u.pressScale(.add, 0, now, 0.04), x0 + inner / 2, cy + bh / 2);
-            b.rect(.{ x0, cy, inner, bh }, bh / 2, if (ok) u.accent else color.alpha(pal.ink, 0.12), true);
-            t.drawCentered(b, .button, x0 + inner / 2, t.baselineFor(.button, cy + bh / 2), if (ok) pal.on_accent else pal.muted, "Add reminder");
+            b.scaleAbout(u.pressScale(.add, 0, now, 0.025), pad + inner / 2, cy + h / 2);
+            b.rect(crisp(.{ pad, cy, inner, h }), u.d(18), if (ok) u.accent else pal.sunken, true);
+            t.drawCentered(b, .button, pad + inner / 2, t.baselineFor(.button, cy + h / 2), if (ok) pal.on_accent else pal.muted, if (u.editing != null) "Save" else "Add task");
             b.resetTransform();
-            if (u.sheet_open) u.addHit(.{ x0, cy, inner, bh }, .add, 0);
+            if (u.sheet_open) u.addHit(.{ pad, cy, inner, h }, .add, 0);
         }
-        b.opacity = 1;
     }
 };
 
-fn holdEase(p: f32) f32 {
-    const x = std.math.clamp(p, 0, 1);
-    // Starts gently, so a tap barely shows; ends steadily.
-    return x * x * (3 - 2 * x) * 0.5 + x * 0.5;
+/// Whole pixels, so straight edges are sharp.
+fn crisp(r: [4]f32) [4]f32 {
+    const x = @round(r[0]);
+    const y = @round(r[1]);
+    return .{ x, y, @round(r[0] + r[2]) - x, @round(r[1] + r[3]) - y };
 }
 
 fn modeName(m: Mode) []const u8 {
     return switch (m) {
         .focus => "Focus",
-        .short => "Break",
-        .long => "Long break",
+        .rest => "Break",
     };
 }
 
 fn shortName(m: Mode) []const u8 {
     return switch (m) {
-        .focus => "focus",
-        .short => "short break",
-        .long => "long break",
+        .focus => "session",
+        .rest => "break",
     };
 }
 
@@ -2843,13 +2336,6 @@ fn localTime(wall_ms: i64) c.struct_tm {
 pub fn dayKey(wall_ms: i64) i32 {
     const tm = localTime(wall_ms);
     return (tm.tm_year + 1900) * 10000 + (tm.tm_mon + 1) * 100 + tm.tm_mday;
-}
-
-fn todayLabel(buf: []u8, wall_ms: i64) []const u8 {
-    const tm = localTime(wall_ms);
-    const days = [_][]const u8{ "SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT" };
-    const months = [_][]const u8{ "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC" };
-    return std.fmt.bufPrint(buf, "TODAY \u{00B7} {s} {d} {s}", .{ days[@intCast(@mod(tm.tm_wday, 7))], @as(u32, @intCast(tm.tm_mday)), months[@intCast(@mod(tm.tm_mon, 12))] }) catch "TODAY";
 }
 
 fn endsAt(buf: []u8, end_ms: i64) []const u8 {

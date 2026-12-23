@@ -19,6 +19,7 @@ const notify = @import("notify.zig");
 const haptics_mod = @import("haptics.zig");
 const Pacing = @import("pacing.zig").Pacing;
 const vsync_mod = @import("vsync.zig");
+const Queue = @import("queue.zig").Queue;
 const Hint = @import("hint.zig").Hint;
 
 const id_events = 1;
@@ -56,6 +57,8 @@ const App = struct {
     haptics: haptics_mod.Worker = .{},
     /// The frame deadline, told to Android (hint.zig).
     hint: Hint = .{},
+    /// Notices finished pictures piling up, and drains them (queue.zig).
+    queue: Queue = .{},
     /// The last frame asked for another (something is moving).
     animating: bool = false,
     pointer: i32 = -1,
@@ -63,8 +66,8 @@ const App = struct {
     bars_light: ?bool = null,
     first_frame: bool = true,
     db: ?db_mod.Db = null,
-    /// `debug.tempo.demo 1` (Paper), `2` (Dark) or `3` (Frosted): a full made-up list for measuring. Nothing is read, saved or
-    /// scheduled, so the real reminders can't be touched.
+    /// `debug.tempo.demo 1` (light) or `2` (dark): a full made-up list for measuring. Nothing is
+    /// read, saved or scheduled, so the real reminders can't be touched.
     demo: bool = false,
     /// While the keyboard animates in or out, its height is read every frame.
     ime_poll_until: u64 = 0,
@@ -338,7 +341,11 @@ const App = struct {
         self.syncBars();
     }
 
+    /// Dark or light icons in the system bars, to suit the theme. Android lays the whole window out
+    /// again for that and holds our pictures back meanwhile, so it waits until the theme has all
+    /// but faded across: then a held picture looks the same as the next one.
     fn syncBars(self: *App) void {
+        if (self.bars_light != null and self.ui.themeFading()) return;
         const light = self.ui.st.dark == 0;
         if (self.bars_light != light) {
             self.bars_light = light;
@@ -368,6 +375,10 @@ const App = struct {
         self.last_vsync = vsync;
         // Asked for ahead by the last frame, and nothing moved or changed since.
         if (!self.visible() or !self.want_frame) return;
+        if (self.queue.leaveOut()) {
+            self.pacing.leftOut();
+            return self.awaitVsync();
+        }
         self.pacing.callback = now -| vsync;
         self.frame(vsync, present);
     }
@@ -401,8 +412,9 @@ const App = struct {
         const built = log.now();
         const fade = self.ui.fade;
         const sum0 = self.gpu.t_sum;
-        const scr0 = self.gpu.t_scr;
         self.gpu.render(&self.batch, self.ui.pal.bg, fade);
+        // The first drawing command waits for a buffer to draw into.
+        self.queue.drew(self.gpu.t_sum[2] - sum0[2], self.period_ns);
         const swap_start = log.now();
         self.thread_ns_sum += log.threadCpu() - cpu_start;
         self.build_ns_sum += built - start;
@@ -418,11 +430,10 @@ const App = struct {
             const p = &self.pacing;
             const done = log.now();
             p.work = swap_start - start;
-            p.stages = .{ built - start, self.gpu.t_sum[1] - sum0[1], self.gpu.t_sum[2] - sum0[2], self.gpu.t_scr[0] - scr0[0], self.gpu.t_scr[1] - scr0[1], self.gpu.t_scr[2] - scr0[2] };
+            p.stages = .{ built - start, self.gpu.t_sum[1] - sum0[1], self.gpu.t_sum[2] - sum0[2] };
             p.swap = done - swap_start;
             p.done = done -| vsync;
             p.thread = log.threadCpu() - cpu_start;
-            p.passes = self.gpu.blur_passes;
             p.ready = if (self.gpu.done_len > 0) self.gpu.done[self.gpu.done_len - 1].ready_ns else 0;
             p.instances = self.batch.len;
         }
@@ -436,7 +447,7 @@ const App = struct {
         self.perf.record(vsync, frame_ns, gpu_ns, self.batch.len);
         if (self.first_frame) {
             self.first_frame = false;
-            log.info("app: first frame at {d:.0} ms ({d} instances, {d} passes)", .{ log.ms(self.glue.created_at, log.now()), self.batch.len, self.gpu.draw_calls });
+            log.info("app: first frame at {d:.0} ms ({d} instances, {d} draw calls)", .{ log.ms(self.glue.created_at, log.now()), self.batch.len, self.gpu.draw_calls });
             self.report_at = start + 5 * std.time.ns_per_s;
             self.perf.window_start = start;
         }
@@ -466,7 +477,7 @@ const App = struct {
         const cpu = self.perf.stats(false, perf_mod.ring);
         const gpu_s = self.perf.stats(true, perf_mod.ring);
         const now = log.now();
-        log.info("perf ({s}): {d} frames total, {d} in last window; CPU per frame (swap included) median {d:.3} ms p95 {d:.3} ms; {s} median {d:.3} ms p95 {d:.3} ms (n={d}); {d} passes, {d} instances; {d} heap allocs inside frames; {d} GL errors", .{
+        log.info("perf ({s}): {d} frames total, {d} in last window; CPU per frame (swap included) median {d:.3} ms p95 {d:.3} ms; {s} median {d:.3} ms p95 {d:.3} ms (n={d}); {d} draw calls, {d} instances; {d} heap allocs inside frames; {d} GL errors", .{
             why,                                                            self.perf.frames,       self.perf.window_frames, cpu.median / 1000, cpu.p95 / 1000,
             if (self.perf.gpu_done) "ready (start to GPU done)" else "GPU", gpu_s.median / 1000,    gpu_s.p95 / 1000,        gpu_s.n,           self.perf.draw_calls,
             self.perf.instances,                                            self.perf.frame_allocs, self.gl_errors,
@@ -477,14 +488,9 @@ const App = struct {
         });
         self.thread_ns_sum = 0;
         const ts = self.gpu.t_sum;
-        log.info("perf: GL mean per frame: timer {d:.3}, upload {d:.3}, blur {d:.3}, screen {d:.3}, swap {d:.3} ms", .{
-            @as(f64, @floatFromInt(ts[0])) / wf / 1e6, @as(f64, @floatFromInt(ts[1])) / wf / 1e6, @as(f64, @floatFromInt(ts[2])) / wf / 1e6, @as(f64, @floatFromInt(ts[3])) / wf / 1e6, @as(f64, @floatFromInt(ts[4])) / wf / 1e6,
+        log.info("perf: GL mean per frame: timer {d:.3}, upload {d:.3}, draw {d:.3}, swap {d:.3} ms", .{
+            @as(f64, @floatFromInt(ts[0])) / wf / 1e6, @as(f64, @floatFromInt(ts[1])) / wf / 1e6, @as(f64, @floatFromInt(ts[2])) / wf / 1e6, @as(f64, @floatFromInt(ts[3])) / wf / 1e6,
         });
-        const sc = self.gpu.t_scr;
-        log.info("perf: screen pass: bind + clear {d:.3}, backdrop + programs {d:.3}, draws {d:.3} ms", .{
-            @as(f64, @floatFromInt(sc[0])) / wf / 1e6, @as(f64, @floatFromInt(sc[1])) / wf / 1e6, @as(f64, @floatFromInt(sc[2])) / wf / 1e6,
-        });
-        self.gpu.t_scr = @splat(0);
         self.gpu.t_sum = @splat(0);
         self.build_ns_sum = 0;
         self.submit_ns_sum = 0;
@@ -494,21 +500,19 @@ const App = struct {
         log.info("perf: {d:.1} fps over the last second at a {d:.2} ms vsync; {d} of the last {d} frames came a vsync or more late", .{
             self.perf.fps(self.last_vsync), @as(f32, @floatFromInt(self.period_ns)) / 1e6, miss.late, miss.n,
         });
-        const from = @max(@min(self.batch.hidden, self.batch.len), if (self.batch.split_len > 0) @min(self.batch.low_only, self.batch.splits[0]) else 0);
-        const px = self.batch.shaded(from, self.batch.len);
+        const px = self.batch.shaded(0, self.batch.len);
         const screen = self.gpu.width * self.gpu.height;
-        log.info("perf: screen pass shades {d:.2} screens: flat core {d:.2}, rect edges {d:.2}, shadow {d:.2}, glyph {d:.2}, arc {d:.2}, line {d:.2}, triangle {d:.2}; {d} blur passes; {d} blurs reused since the last report", .{
-            (px[0] + px[1] + px[2] + px[3] + px[4] + px[5] + px[6]) / screen, px[6] / screen, px[0] / screen, px[1] / screen, px[2] / screen, px[3] / screen, px[4] / screen, px[5] / screen, self.gpu.blur_passes, self.gpu.blurs_reused,
+        log.info("perf: shades {d:.2} screens: flat {d:.2}, edges {d:.2}, shadow {d:.2}, glyph {d:.2}, arc {d:.2}, line {d:.2}", .{
+            (px[0] + px[1] + px[2] + px[3] + px[4] + px[5]) / screen, px[5] / screen, px[0] / screen, px[1] / screen, px[2] / screen, px[3] / screen, px[4] / screen,
         });
-        self.gpu.blurs_reused = 0;
         if (gpu_mod.spin) {
             // The biggest shaded instances (a debugging aid).
             var top: [10]usize = @splat(0);
             var area: [10]f32 = @splat(0);
-            for (from..self.batch.len) |i| {
+            for (0..self.batch.len) |i| {
                 const it = self.batch.items[i];
                 const kind: usize = @intFromFloat(it.params[1] + 0.5);
-                const pad: f32 = if (kind == 1) it.params[2] * 2.5 + 1 else if (kind == 2 or kind == 6) 0 else 1;
+                const pad: f32 = if (kind == 1) it.params[2] * 2.5 + 1 else if (kind == 2 or kind == 5) 0 else 1;
                 const a = @max(@min(it.rect[0] + it.rect[2] + pad, it.clip[2]) - @max(it.rect[0] - pad, it.clip[0]), 0) * @max(@min(it.rect[1] + it.rect[3] + pad, it.clip[3]) - @max(it.rect[1] - pad, it.clip[1]), 0);
                 var j: usize = 10;
                 while (j > 0 and area[j - 1] < a) j -= 1;
@@ -530,11 +534,15 @@ const App = struct {
 
     fn load(self: *App) void {
         var prop: [c.PROP_VALUE_MAX]u8 = undefined;
+        // `debug.tempo.perf 1` shows the frame-time chip, and the panel it opens.
+        const dev = c.__system_property_get("debug.tempo.perf", &prop) > 0 and prop[0] == '1';
+        self.ui.dev = dev;
         if (c.__system_property_get("debug.tempo.demo", &prop) > 0 and prop[0] >= '1' and prop[0] <= '3') {
             self.demo = true;
             var st: State = .demo(wallMs());
-            st.dark = prop[0] - '1';
+            st.dark = @intFromBool(prop[0] != '1');
             self.ui = Ui.init(st);
+            self.ui.dev = dev;
             log.warn("app: a made-up list, never saved (debug.tempo.demo)", .{});
             return;
         }
@@ -556,6 +564,7 @@ const App = struct {
         } else |_| {}
         const loaded = db.load(self.ui.st);
         self.ui = Ui.init(loaded);
+        self.ui.dev = dev;
         self.db = db;
         log.info("app: sqlite {s} ready (wal={}, {d} tasks, {d} sessions, theme={d})", .{
             db_mod.Db.version(), db.wal, loaded.task_count, loaded.sessions, loaded.dark,

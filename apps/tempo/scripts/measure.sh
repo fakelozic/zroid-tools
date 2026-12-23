@@ -8,6 +8,7 @@ guard() {
     { echo "measure: Tempo is not in the foreground; stopping" >&2; exit 1; }
 }
 adb shell setprop debug.tempo.exp "${1:-0}"
+adb shell setprop debug.tempo.perf 1   # shows the chip
 adb shell am force-stop io.github.fakelozic.tempo
 sleep 0.5
 adb logcat -c

@@ -27,9 +27,12 @@
         android:theme="@android:style/Theme.Black.NoTitleBar">
         <!-- Lets `adb shell simpleperf` sample Tempo (frame-time work); nothing else can. -->
         <profileable android:shell="true" />
+        <!-- Not hardware accelerated: Tempo draws with OpenGL itself, so Android's own renderer
+             would only sit there, with a second graphics context (about 10 MB). -->
         <activity
             android:name="android.app.NativeActivity"
             android:exported="true"
+            android:hardwareAccelerated="false"
             android:launchMode="singleTask"
             android:screenOrientation="portrait"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density">

@@ -1,23 +1,16 @@
 //! The pure parts of Tempo's gestures and reminder times, tested on the PC (`zig build test`).
 //!
-//! interaction-intent, applied: a tap acts at once and a double tap layers on top (§1); a drag
-//! near the list's edge scrolls with a speed that rises the closer it gets (§2, recipe 4); a
-//! long press and a hold commit over the length of the press and can be backed out of (§4).
+//! A tap acts at once. A drag near the list's edge scrolls, faster the closer it gets. A long press
+//! opens a row's menu over the length of the press, and can be backed out of.
 
 const std = @import("std");
 
 const ms: u64 = std.time.ns_per_ms;
 
-/// Press-and-hold until the 3D Touch menu blooms.
+/// Press and hold until a row's menu opens.
 pub const long_press_ns: u64 = 270 * ms;
-/// A press shows no buildup before this, so taps and scrolls never flash.
-pub const press_delay_ns: u64 = 90 * ms;
-/// Two taps closer than this on the same target are a double tap.
-pub const double_tap_ns: u64 = 280 * ms;
-/// Hold-to-reset and hold-to-clear.
-pub const hold_ns: u64 = 600 * ms;
 
-/// Recipe 4, gradient edge auto-scroll: pixels per second, negative upwards, 0 outside the two
+/// Edge auto-scroll: pixels per second, negative upwards, 0 outside the two
 /// `edge`-tall zones inside [`top`, `bottom`]. Quadratic: slow at the zone's start, `most` at
 /// (or past) the edge itself.
 pub fn edgeScrollSpeed(y: f32, top: f32, bottom: f32, edge: f32, most: f32) f32 {
@@ -32,28 +25,6 @@ fn ramp(d: f32, edge: f32, most: f32) f32 {
     const k = 1 - std.math.clamp(d, 0, edge) / edge;
     return most * k * k;
 }
-
-/// Taps on the same target in quick succession. The first tap has already acted when the
-/// second arrives (it was correct either way), so nothing ever waits.
-pub const Taps = struct {
-    key: u32 = none,
-    t: u64 = 0,
-    x: f32 = 0,
-    y: f32 = 0,
-
-    pub const none: u32 = std.math.maxInt(u32);
-
-    /// Records a tap on `key` at `t`; true when it completes a double tap.
-    pub fn tap(s: *Taps, target: u32, t: u64, x: f32, y: f32, slop: f32) bool {
-        const near = (x - s.x) * (x - s.x) + (y - s.y) * (y - s.y) <= slop * slop;
-        if (s.key == target and t >= s.t and t - s.t <= double_tap_ns and near) {
-            s.key = none;
-            return true;
-        }
-        s.* = .{ .key = target, .t = t, .x = x, .y = y };
-        return false;
-    }
-};
 
 pub const Placement = struct { y: f32, below: bool };
 
@@ -203,20 +174,6 @@ test "edge scroll speed ramps quadratically toward each edge" {
     try testing.expectApproxEqAbs(@as(f32, -250), edgeScrollSpeed(132, top, bottom, 64, 1000), 1e-3);
     try testing.expectApproxEqAbs(@as(f32, 250), edgeScrollSpeed(1068, top, bottom, 64, 1000), 1e-3);
     try testing.expect(edgeScrollSpeed(1090, top, bottom, 64, 1000) > edgeScrollSpeed(1080, top, bottom, 64, 1000));
-}
-
-test "a double tap needs the same target, quick, and close" {
-    var t: Taps = .{};
-    try testing.expect(!t.tap(3, 0, 10, 10, 20));
-    try testing.expect(t.tap(3, 200 * ms, 14, 12, 20));
-    // The pair is used up: a third tap starts over.
-    try testing.expect(!t.tap(3, 300 * ms, 14, 12, 20));
-    // Too slow.
-    try testing.expect(!t.tap(3, 700 * ms, 14, 12, 20));
-    // Another target.
-    try testing.expect(!t.tap(4, 800 * ms, 14, 12, 20));
-    // Too far.
-    try testing.expect(!t.tap(4, 900 * ms, 140, 12, 20));
 }
 
 test "the menu goes below the row, else above, and is never clipped" {

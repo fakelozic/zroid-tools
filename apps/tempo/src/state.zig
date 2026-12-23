@@ -5,7 +5,7 @@
 
 const std = @import("std");
 
-pub const Mode = enum(u8) { focus = 0, short = 1, long = 2 };
+pub const Mode = enum(u8) { focus = 0, rest = 1 };
 pub const Run = enum(u8) { idle = 0, running = 1, paused = 2 };
 pub const Tab = enum(u8) { focus = 0, tasks = 1 };
 pub const Priority = enum(u8) { none = 0, low = 1, medium = 2, high = 3 };
@@ -41,16 +41,23 @@ pub const Task = extern struct {
             .tag = tag,
             .due_ms = due_ms,
         };
+        t.rename(s);
+        return t;
+    }
+
+    pub fn rename(t: *Task, s: []const u8) void {
         const n = @min(s.len, title_cap);
+        t.title = @splat(0);
         @memcpy(t.title[0..n], s[0..n]);
         t.title_len = @intCast(n);
-        return t;
     }
 };
 
 pub const State = extern struct {
     magic: u32 = magic_value,
-    minutes: [3]u8 = .{ 25, 5, 15 },
+    /// How long a focus session and a break last.
+    minutes: [2]u8 = .{ 25, 5 },
+    _pad_long: u8 = 0,
     mode: Mode = .focus,
     run: Run = .idle,
     dark: u8 = 0,
@@ -70,9 +77,7 @@ pub const State = extern struct {
     day: i32 = 0,
     sessions: u8 = 0,
     goal: u8 = 8,
-    /// Focus sessions since the last long break.
-    cycle: u8 = 0,
-    _pad1: u8 = 0,
+    _pad1: [2]u8 = .{ 0, 0 },
     focus_ms: i64 = 0,
     tasks: [max_tasks]Task = @splat(.{}),
 
@@ -165,18 +170,13 @@ pub const State = extern struct {
         if (was == .focus and completed) {
             s.sessions +|= 1;
             s.focus_ms += s.durationMs();
-            s.cycle +|= 1;
             if (s.current >= 0 and s.current < s.task_count) {
                 const t = &s.tasks[@intCast(s.current)];
                 t.sessions +|= 1;
             }
         }
         s.reset();
-        s.mode = switch (was) {
-            .focus => if (s.cycle >= 4) .long else .short,
-            .short, .long => .focus,
-        };
-        if (s.mode == .long) s.cycle = 0;
+        s.mode = if (was == .focus) .rest else .focus;
     }
 
     /// A new day starts a new tally.
@@ -185,7 +185,6 @@ pub const State = extern struct {
         s.day = today;
         s.sessions = 0;
         s.focus_ms = 0;
-        s.cycle = 0;
     }
 
     pub fn doneCount(s: *const State) usize {
@@ -350,17 +349,18 @@ test "a session runs on the wall clock, pauses and resumes" {
     try testing.expect(s.due(100_000 + 24 * 60_000));
 }
 
-test "finishing focus counts it and offers a break; the fourth earns a long one" {
+test "finishing focus counts it and offers a break, as long as you set it" {
     var s: State = .seeded(1_000_000);
     s.current = 0;
+    s.minutes[1] = 20;
     for (0..3) |_| {
         s.finish(true);
-        try testing.expectEqual(Mode.short, s.mode);
+        try testing.expectEqual(Mode.rest, s.mode);
+        try testing.expectEqual(@as(i64, 20 * 60_000), s.durationMs());
         s.finish(true);
         try testing.expectEqual(Mode.focus, s.mode);
     }
     s.finish(true);
-    try testing.expectEqual(Mode.long, s.mode);
     try testing.expectEqual(@as(u8, 4), s.sessions);
     try testing.expectEqual(@as(u8, 4), s.tasks[0].sessions);
     try testing.expectEqual(@as(i64, 100 * 60_000), s.focus_ms);

@@ -293,7 +293,6 @@ pub const Db = struct {
         const prefs = [_]struct { []const u8, i64 }{
             .{ "minutes_0", st.minutes[0] },
             .{ "minutes_1", st.minutes[1] },
-            .{ "minutes_2", st.minutes[2] },
             .{ "mode", @backingInt(st.mode) },
             .{ "run", @backingInt(st.run) },
             .{ "dark", st.dark },
@@ -306,7 +305,6 @@ pub const Db = struct {
             .{ "day", st.day },
             .{ "sessions", st.sessions },
             .{ "goal", st.goal },
-            .{ "cycle", st.cycle },
             .{ "focus_ms", st.focus_ms },
             .{ "schema", schema_version },
         };
@@ -373,14 +371,16 @@ pub const Db = struct {
     }
 };
 
+/// Tempo used to have two kinds of break. A saved long one (mode 2) is simply a break now.
+const long_break = 2;
+
 /// Puts one `prefs` row into `st`; a value out of its field's range keeps the field's default.
 fn applyPref(st: *State, key: []const u8, v: i64) void {
     const d: State = .{};
     const eql = std.mem.eql;
     if (eql(u8, key, "minutes_0")) st.minutes[0] = int(u8, v, d.minutes[0]) //
     else if (eql(u8, key, "minutes_1")) st.minutes[1] = int(u8, v, d.minutes[1]) //
-    else if (eql(u8, key, "minutes_2")) st.minutes[2] = int(u8, v, d.minutes[2]) //
-    else if (eql(u8, key, "mode")) st.mode = enumOr(state.Mode, v, d.mode) //
+    else if (eql(u8, key, "mode")) st.mode = enumOr(state.Mode, if (v == long_break) @backingInt(state.Mode.rest) else v, d.mode) //
     else if (eql(u8, key, "run")) st.run = enumOr(state.Run, v, d.run) //
     else if (eql(u8, key, "dark")) st.dark = int(u8, v, d.dark) //
     else if (eql(u8, key, "tab")) st.tab = enumOr(state.Tab, v, d.tab) //
@@ -392,7 +392,6 @@ fn applyPref(st: *State, key: []const u8, v: i64) void {
     else if (eql(u8, key, "day")) st.day = int(i32, v, d.day) //
     else if (eql(u8, key, "sessions")) st.sessions = int(u8, v, d.sessions) //
     else if (eql(u8, key, "goal")) st.goal = int(u8, v, d.goal) //
-    else if (eql(u8, key, "cycle")) st.cycle = int(u8, v, d.cycle) //
     else if (eql(u8, key, "focus_ms")) st.focus_ms = v;
     // Unknown keys (a newer schema's) are ignored.
 }
@@ -407,7 +406,7 @@ fn enumOr(comptime E: type, v: i64, default: E) E {
 
 /// Field by field: the bytes of a `State` include padding the compiler leaves undefined.
 fn same(a: *const State, b: *const State) bool {
-    inline for (.{ "minutes", "mode", "run", "dark", "tab", "current", "task_count", "filter_tag", "completed_open", "end_ms", "left_ms", "day", "sessions", "goal", "cycle", "focus_ms" }) |f| {
+    inline for (.{ "minutes", "mode", "run", "dark", "tab", "current", "task_count", "filter_tag", "completed_open", "end_ms", "left_ms", "day", "sessions", "goal", "focus_ms" }) |f| {
         if (!std.meta.eql(@field(a, f), @field(b, f))) return false;
     }
     for (a.tasks[0..@min(a.task_count, state.max_tasks)], b.tasks[0..@min(b.task_count, state.max_tasks)]) |*x, *y| {
@@ -421,11 +420,13 @@ fn same(a: *const State, b: *const State) bool {
 
 /// The bytes of an old `state.bin` as a `State`, or null when they can't be one: wrong magic, or
 /// a count or enum byte out of range (an invalid enum value would be illegal to even hold).
-fn legacyState(raw: *align(@alignOf(State)) const [@sizeOf(State)]u8) ?*const State {
+fn legacyState(raw: *align(@alignOf(State)) [@sizeOf(State)]u8) ?*const State {
     const magic = std.mem.readInt(u32, raw[@offsetOf(State, "magic")..][0..4], builtin.cpu.arch.endian());
     if (magic != State.magic_value) return null;
     if (raw[@offsetOf(State, "task_count")] > state.max_tasks) return null;
-    if (std.enums.fromInt(state.Mode, raw[@offsetOf(State, "mode")]) == null) return null;
+    const mode = &raw[@offsetOf(State, "mode")];
+    if (mode.* == long_break) mode.* = @backingInt(state.Mode.rest);
+    if (std.enums.fromInt(state.Mode, mode.*) == null) return null;
     if (std.enums.fromInt(state.Run, raw[@offsetOf(State, "run")]) == null) return null;
     if (std.enums.fromInt(state.Tab, raw[@offsetOf(State, "tab")]) == null) return null;
     for (0..state.max_tasks) |i| {
@@ -473,8 +474,8 @@ fn expectSame(want: *const State, got: *const State) !void {
 /// A state that touches every field with a non-default value.
 fn busyState() State {
     var s: State = .seeded(1_765_000_000_000);
-    s.minutes = .{ 50, 10, 20 };
-    s.mode = .short;
+    s.minutes = .{ 50, 20 };
+    s.mode = .rest;
     s.run = .paused;
     s.dark = 2;
     s.tab = .tasks;
@@ -486,7 +487,6 @@ fn busyState() State {
     s.day = 20261210;
     s.sessions = 7;
     s.goal = 10;
-    s.cycle = 3;
     s.focus_ms = 7 * 50 * 60_000;
     s.tasks[1].alerted = 1;
     s.tasks[1].sessions = 2;
@@ -674,6 +674,27 @@ test "rows out of range load as defaults instead of crashing" {
     try testing.expectEqual(state.Tag.inbox, got.tasks[0].tag);
     try testing.expectEqual(@as(u8, 1), got.tasks[0].est);
     try testing.expectEqual(s.task_count, got.task_count);
+}
+
+test "a long break saved by an older Tempo opens as a break" {
+    var t: TestDb = .init();
+    defer t.deinit();
+    var db = try Db.open(t.path(file_name));
+    defer db.close();
+    var s: State = .seeded(0);
+    s.minutes[1] = 12;
+    try db.save(&s);
+    try testing.expectEqual(SQLITE_OK, sqlite3_exec(db.handle, "UPDATE prefs SET val = 2 WHERE key = 'mode'; INSERT INTO prefs VALUES('minutes_2', 15), ('cycle', 3);", null, null, null));
+    const got = db.load(.{});
+    try testing.expectEqual(state.Mode.rest, got.mode);
+    try testing.expectEqual([2]u8{ 25, 12 }, got.minutes);
+
+    var old: State align(@alignOf(State)) = .seeded(0);
+    const raw: *align(@alignOf(State)) [@sizeOf(State)]u8 = @ptrCast(&old);
+    raw[@offsetOf(State, "mode")] = 2;
+    try testing.expectEqual(state.Mode.rest, legacyState(raw).?.mode);
+    // The old file's bytes still mean the same things.
+    try testing.expectEqual(@as(usize, 7), @offsetOf(State, "mode"));
 }
 
 test "state.bin is imported once, only into an empty database" {

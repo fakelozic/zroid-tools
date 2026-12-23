@@ -5,9 +5,10 @@ test {
     _ = @import("theme.zig");
     _ = @import("state.zig");
     _ = @import("perf.zig");
+    _ = @import("queue.zig");
     _ = @import("intent.zig");
     _ = @import("db.zig");
-    _ = @import("glass_upgrade.zig");
+    _ = @import("shaders.zig");
     _ = @import("icons.zig");
     _ = @import("text.zig");
 }

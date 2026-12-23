@@ -38,10 +38,10 @@ adb logcat -d -s tempo:V | sed 's/^.*tempo *: //' | grep "^work:" | awk -v lo="$
     n++; ws[n] = w; if (w > budget) over++
     if (little) { nl++; if (w > budget) ol++ } else { nb++; if (w > budget) ob++ }
     if (w > worst) worst = w
-    if (w > budget) { for (k = 0; k < 6; k++) st[k] += $(4 + k); sw += $12; po += $15; io += $18 }
-    pa += $15; ins += $18
-    if ($21 > 0) { nr++; rs[nr] = $21; if ($21 > budget) ro++ }
-    for (k = 0; k < 6; k++) all[k] += $(4 + k)
+    if (w > budget) { for (k = 0; k < 3; k++) st[k] += $(4 + k); sw += $9; io += $12 }
+    ins += $12
+    if ($15 > 0) { nr++; rs[nr] = $15; if ($15 > budget) ro++ }
+    for (k = 0; k < 3; k++) all[k] += $(4 + k)
   }
   END {
     if (n == 0) { print "budget: no frames logged"; exit 1 }
@@ -49,6 +49,6 @@ adb logcat -d -s tempo:V | sed 's/^.*tempo *: //' | grep "^work:" | awk -v lo="$
     printf "frames %d: %d over %d ms (%.1f%%); median %.2f, p95 %.2f, p99 %.2f, worst %.2f ms\n", n, over, budget, 100 * over / n, ws[int(n * 0.5) + 1], ws[int(n * 0.95) + 1], ws[int(n * 0.99) + 1], worst
     printf "  little cores: %d frames, %d over; big cores: %d frames, %d over\n", nl, ol, nb, ob
     if (nr) { asort(rs); printf "  ready (start to GPU done), %d frames: %d over %d ms; median %.2f, p95 %.2f, p99 %.2f, worst %.2f ms\n", nr, ro, budget, rs[int(nr * 0.5) + 1], rs[int(nr * 0.95) + 1], rs[int(nr * 0.99) + 1], rs[nr] }
-    printf "  mean per frame:  build %.2f, upload %.2f, blur %.2f, clear %.2f, backdrop %.2f, draws %.2f ms; %.1f offscreen passes, %.0f instances\n", all[0] / n, all[1] / n, all[2] / n, all[3] / n, all[4] / n, all[5] / n, pa / n, ins / n
-    if (over) printf "  mean when over:  build %.2f, upload %.2f, blur %.2f, clear %.2f, backdrop %.2f, draws %.2f ms; swap %.2f; %.1f passes, %.0f instances\n", st[0] / over, st[1] / over, st[2] / over, st[3] / over, st[4] / over, st[5] / over, sw / over, po / over, io / over
+    printf "  mean per frame:  build %.2f, upload %.2f, draw %.2f ms; %.0f instances\n", all[0] / n, all[1] / n, all[2] / n, ins / n
+    if (over) printf "  mean when over:  build %.2f, upload %.2f, draw %.2f ms; swap %.2f; %.0f instances\n", st[0] / over, st[1] / over, st[2] / over, sw / over, io / over
   }'
