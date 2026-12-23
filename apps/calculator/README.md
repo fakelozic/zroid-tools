@@ -1,12 +1,14 @@
 # Calculator
 
-An everyday calculator for Android, a [zui](https://github.com/fakelozic/zui) app drawn from Zig
-behind zui's `ZuiActivity`. It is the phone design of tally, the calculator in
-[ryos](https://github.com/fakelozic/ryos) (`apps/tally/design/prototypes.html`), with the same
-engine.
+An Android calculator with a running history. Tap an earlier result to use it in
+a new calculation, or hold it to copy the value. Scroll up to see older calculations.
 
-- The history is the display: answered sums sit above the one being typed; scroll up for older
-  ones, and tap one to carry its answer on.
+Calculator uses [zui](https://github.com/fakelozic/zui) and its Kotlin host,
+`ZuiActivity`. It shares its design and calculation rules with
+[Tally](https://github.com/fakelozic/ryos/tree/main/apps/tally), the RyOS desktop calculator.
+
+## Using Calculator
+
 - Precedence and brackets: the `( )` key opens or closes the right one, open brackets close
   themselves at the end, and implicit multiplication works (`2π`, `2(3)`, `3√(4)`).
 - Percent works the way people use it: `200 + 10%` is 220, and `50%` is 0.5.
@@ -28,6 +30,10 @@ engine.
   two seconds does the same (sliding off the key calls it off).
 - The history, the sum being typed, the look and the vibration switch are kept between runs, in
   one small file replaced whole.
+
+## Build and test
+
+Follow the [prerequisites](../../README.md#building), then run these commands from the repository root.
 
 ```sh
 zig build test-calculator                      # the engine, history file, looks and scenes, on the PC

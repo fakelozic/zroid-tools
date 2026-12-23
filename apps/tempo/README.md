@@ -1,10 +1,12 @@
 # Tempo
 
-A focus timer and task list for Android, written in Zig 0.17.1 and drawn entirely on the GPU.
+Plan your tasks, start a focus session and get reminders even when Tempo is in
+the background. On a reminder notification, choose **+15 min** to snooze or
+**Done** to complete the task.
 
-Tempo started in [zui](https://github.com/fakelozic/zui) as a spike, to try out on real phones what
-zui's Android backend and GPU painter will need. It moved here once people started using it. It
-reads its fonts and rasterises its text and icons with zui (see [Text](#text)).
+Tempo began as an Android rendering experiment in [zui](https://github.com/fakelozic/zui).
+The app uses Zig 0.17.1 and OpenGL ES. zui reads the fonts and rasterises
+[text and icons](#text) into a shared GPU atlas.
 
 ## What it shows
 

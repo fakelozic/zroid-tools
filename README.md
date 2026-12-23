@@ -1,13 +1,14 @@
 # zroid-tools
 
-Small Android apps written in Zig, with a little Kotlin where Android needs it, and no Gradle. Each app is a native
-library behind a `NativeActivity`, packed into an APK by one shell script.
+Android apps built with Zig and the Android NDK. Each app packages a native library
+behind a `NativeActivity`. A [shared script](shared/android/apk.sh) builds and signs
+the APK without Gradle.
 
-| App | What it is |
-| --- | --- |
-| [Tempo](apps/tempo) | a focus timer and task list, with reminders |
-| [Calculator](apps/calculator) | an everyday calculator: the history is the display, two looks |
-| [still](apps/still) | a fast camera that keeps pictures the way the sensor saw them, with RAW |
+| App | What you can do |
+|---|---|
+| [Tempo](apps/tempo/README.md) | Plan tasks, run focus sessions and snooze reminders. |
+| [Calculator](apps/calculator/README.md) | Calculate percentages, use scientific functions and reuse previous answers. |
+| [still](apps/still/README.md) | Take photos with minimal processing and capture RAW files on supported cameras. |
 
 A sound meter is planned.
 
@@ -35,10 +36,10 @@ You need:
 - a Java runtime, for `keytool`, `apksigner`, the Kotlin compiler and R8, which shrinks the
   Kotlin to what the app uses.
 
-The build fetches [zui](https://github.com/fakelozic/zui), the Zig UI library the apps are moving
-onto, at the commit `build.zig.zon` names. The calculator is a whole zui app, drawn by zui behind
-its `ZuiActivity`. still uses its text and threads; Tempo reads its fonts and rasterises its text
-and icons with it.
+The build fetches the [zui](https://github.com/fakelozic/zui) revision pinned in
+[build.zig.zon](build.zig.zon). Calculator uses zui's Android activity and CPU
+renderer. Tempo uses its fonts and rasteriser to prepare text and icons for the GPU.
+still uses zui for text and thread coordination.
 
 ```sh
 zig build                              # every app's native library, in zig-out/lib/

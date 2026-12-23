@@ -1,10 +1,11 @@
 # <img src="docs/icon.png" width="64" height="64" align="middle" alt=""> still
 
-A fast photo camera for Android that keeps pictures the way the sensor saw them: no noise
-smoothing, no sharpening, no multi-frame tricks. Written in Zig as a `NativeActivity`: no Java
-or Kotlin of its own, and no Gradle. Its text and threads come from
-[zui](https://github.com/fakelozic/zui); the camera, the GPU drawing and the Android glue are its
-own until zui has an Android layer.
+still is an Android camera that requests minimal processing. It asks the camera
+to skip noise reduction and sharpening and avoids combining multiple exposures.
+
+The app uses Zig and Android's `NativeActivity`, with no app-specific Java or Kotlin
+and no Gradle. It uses [zui](https://github.com/fakelozic/zui) for text and thread
+coordination and handles camera access, GPU rendering and Android integration itself.
 
 ## What it does
 
