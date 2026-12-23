@@ -99,6 +99,22 @@ pub const State = extern struct {
         return s;
     }
 
+    /// A full list for measuring (`debug.tempo.demo`): every slot taken, in all three sections.
+    /// Nothing falls due while it is on screen.
+    pub fn demo(now_ms: i64) State {
+        var s: State = .seeded(now_ms);
+        const names = s.tasks;
+        const n = s.task_count;
+        const day_ms: i64 = 24 * 60 * 60_000;
+        for (&s.tasks, 0..) |*t, i| {
+            t.* = names[i % n];
+            t.done = @intFromBool(i >= max_tasks - 4);
+            t.due_ms = if (i < 10 or t.done != 0) 0 else now_ms + 2 * day_ms;
+        }
+        s.task_count = max_tasks;
+        return s;
+    }
+
     pub fn durationMs(s: *const State) i64 {
         return @as(i64, s.minutes[@backingInt(s.mode)]) * 60_000;
     }
@@ -422,4 +438,11 @@ test "notification actions apply only to the task they were made for" {
     try testing.expectEqual(@as(usize, 1), s.applyActions(one));
     try testing.expectEqual(@as(u8, 0), s.tasks[1].alerted);
     try testing.expectEqual(@as(i64, 7_000_000), s.tasks[1].due_ms);
+}
+
+test "the demo list is full and nothing in it is due soon" {
+    const s: State = .demo(1_000_000);
+    try std.testing.expectEqual(@as(usize, max_tasks), s.task_count);
+    try std.testing.expectEqual(@as(usize, 4), s.doneCount());
+    for (s.tasks) |t| try std.testing.expect(t.due_ms == 0 or t.due_ms > 1_000_000 + 24 * 60 * 60_000);
 }

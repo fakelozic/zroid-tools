@@ -63,6 +63,9 @@ const App = struct {
     bars_light: ?bool = null,
     first_frame: bool = true,
     db: ?db_mod.Db = null,
+    /// `debug.tempo.demo 1` (Paper), `2` (Dark) or `3` (Frosted): a full made-up list for measuring. Nothing is read, saved or
+    /// scheduled, so the real reminders can't be touched.
+    demo: bool = false,
     /// While the keyboard animates in or out, its height is read every frame.
     ime_poll_until: u64 = 0,
     /// Report to the log every few seconds of drawing.
@@ -83,8 +86,18 @@ const App = struct {
         return self.resumed and self.gpu.ready();
     }
 
+    /// Asks for a frame at the next vsync.
     fn requestFrame(self: *App) void {
         self.want_frame = true;
+        self.awaitVsync();
+    }
+
+    /// Asks to be called at the next vsync. `frame` does this before its work, not after: a
+    /// frame may take longer than a refresh and still be on time (Android gives it 11.6 ms at
+    /// 120 Hz, and the swap waits until the GPU has finished the frame before), but asking only
+    /// once it was done missed the vsync that came meanwhile, and the screen kept the old
+    /// picture for one refresh.
+    fn awaitVsync(self: *App) void {
         if (self.frame_pending or !self.visible()) return;
         if (self.choreographer) |ch| {
             if (self.timelines) |t| t.post(ch, onVsync, self) else c.AChoreographer_postFrameCallback64(ch, onFrame, self);
@@ -160,14 +173,14 @@ const App = struct {
             .resumed => {
                 self.resumed = true;
                 // Back in front: the app shows the session and reminders itself.
-                if (self.env) |env| notify.clear(env, self.glue.activity.*.clazz);
+                if (!self.demo) if (self.env) |env| notify.clear(env, self.glue.activity.*.clazz);
                 // Done and Snooze pressed on notifications while away, before the reminders
                 // are looked at (so a done one shows no banner).
-                if (self.glue.activity.*.internalDataPath) |dir| {
+                if (!self.demo) if (self.glue.activity.*.internalDataPath) |dir| {
                     var buf: [4096]u8 = undefined;
                     const text = notify.takeActions(std.mem.span(dir), &buf);
                     if (text.len > 0) log.info("notify: {d} notification action(s) applied", .{self.ui.applyActions(text, log.now())});
-                }
+                };
                 self.ui.st.rollDay(ui_mod.dayKey(wallMs()));
                 self.ui.tick(log.now(), wallMs());
                 self.bars_light = null;
@@ -179,10 +192,10 @@ const App = struct {
                 if (self.ui.sheet_open) self.glue.editor.send(editor.Cmd.hide, "");
                 self.save();
                 // Going away: alarms for the session's end and reminders still to come.
-                if (self.env) |env| {
+                if (!self.demo) if (self.env) |env| {
                     const n = notify.schedule(env, self.glue.activity.*.clazz, &self.ui.st, wallMs());
                     log.info("notify: {d} alarm(s) set", .{n});
-                }
+                };
                 self.logStats("pause");
             },
             .destroy => {
@@ -353,7 +366,8 @@ const App = struct {
         const now = log.now();
         if (self.last_vsync != 0) self.pacing.arrived(vsync -| self.last_vsync, self.period_ns);
         self.last_vsync = vsync;
-        if (!self.visible()) return;
+        // Asked for ahead by the last frame, and nothing moved or changed since.
+        if (!self.visible() or !self.want_frame) return;
         self.pacing.callback = now -| vsync;
         self.frame(vsync, present);
     }
@@ -370,6 +384,7 @@ const App = struct {
     /// Builds and draws one frame for the vsync at `vsync`, its animations as at `present`.
     fn frame(self: *App, vsync: u64, present: u64) void {
         self.want_frame = false;
+        self.awaitVsync();
         const start = log.now();
         const cpu_start = log.threadCpu();
         const allocs_before = @atomicLoad(u64, &self.counting.count, .monotonic);
@@ -514,6 +529,15 @@ const App = struct {
     }
 
     fn load(self: *App) void {
+        var prop: [c.PROP_VALUE_MAX]u8 = undefined;
+        if (c.__system_property_get("debug.tempo.demo", &prop) > 0 and prop[0] >= '1' and prop[0] <= '3') {
+            self.demo = true;
+            var st: State = .demo(wallMs());
+            st.dark = prop[0] - '1';
+            self.ui = Ui.init(st);
+            log.warn("app: a made-up list, never saved (debug.tempo.demo)", .{});
+            return;
+        }
         const data_path: [*:0]const u8 = self.glue.activity.*.internalDataPath orelse {
             log.warn("app: no internal data path; state will not persist", .{});
             return;
@@ -552,6 +576,14 @@ fn wallMs() i64 {
     return @as(i64, ts.sec) * 1000 + @divFloor(@as(i64, ts.nsec), 1_000_000);
 }
 
+/// Puts this thread level with Android's own drawing threads. A new thread starts at nice 0,
+/// where background work on the same core holds a frame up by milliseconds.
+fn raisePriority() void {
+    const nice: isize = -10; // what Android gives its RenderThread
+    const rc = std.os.linux.syscall3(.setpriority, 0, 0, @bitCast(nice));
+    if (std.os.linux.errno(rc) != .SUCCESS) log.warn("app: can't raise the frame thread's priority: {t}", .{std.os.linux.errno(rc)});
+}
+
 var counting: perf_mod.Counting = .{ .child = std.heap.c_allocator };
 
 pub fn run(glue: *main.Glue) void {
@@ -579,6 +611,7 @@ pub fn run(glue: *main.Glue) void {
     if (self.env) |env| notify.channels(env, glue.activity.*.clazz);
     self.haptics.start(glue.activity.*.vm, glue.activity.*.clazz);
     defer self.haptics.stop();
+    raisePriority();
     self.pacing = .init();
     self.hint = .init(perf_mod.budget_ns);
     defer self.hint.deinit();
