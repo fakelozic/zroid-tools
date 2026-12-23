@@ -323,7 +323,23 @@ pub const Day = struct {
     mday: u8,
     mon: u8,
 
+    /// Days already asked for. The C library reads the time zone's rules anew for each time, a
+    /// microsecond or so, and the history's length needs the day of every sum in every frame.
+    /// A quarter of an hour is always within one day, and clocks change only between two.
+    const Known = struct { quarter: i32 = 0, day: i32 = 0, mday: u8 = 0, mon: u8 = 0 };
+    threadlocal var known: [512]Known = @splat(.{});
+
     pub fn of(ms: i64) Day {
+        const quarter = std.math.cast(i32, @divFloor(ms, 15 * std.time.ms_per_min)) orelse return ask(ms);
+        const k = &known[@as(u32, @bitCast(quarter)) % known.len];
+        // An unused place says quarter 0, the first of 1970: that one is always asked.
+        if (k.quarter == quarter and quarter != 0) return .{ .n = k.day, .mday = k.mday, .mon = k.mon };
+        const d = ask(ms);
+        k.* = .{ .quarter = quarter, .day = @intCast(d.n), .mday = d.mday, .mon = d.mon };
+        return d;
+    }
+
+    fn ask(ms: i64) Day {
         const s: i64 = @divFloor(ms, 1000);
         var tm: Tm = undefined;
         if (localtime_r(&s, &tm) == null) return .{ .n = @divFloor(s, 86400), .mday = 1, .mon = 0 };
@@ -355,6 +371,17 @@ pub fn nowMs() i64 {
 // ── tests ────────────────────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+
+test "a day remembered is the day asked for, across years and changes of the clock" {
+    var prng: std.Random.DefaultPrng = .init(20261223);
+    const r = prng.random();
+    for (0..4000) |i| {
+        // Steps of minutes to months from 2020 on, and some before 1970.
+        const ms: i64 = if (i % 50 == 0) -r.intRangeAtMost(i64, 1, 1 << 40) else 1577836800000 + r.intRangeAtMost(i64, 0, 1 << 38);
+        for ([_]i64{ ms, ms + 60_000, ms + 86_400_000, ms }) |at| try testing.expectEqual(Day.ask(at), Day.of(at));
+    }
+    try testing.expectEqual(Day.ask(5), Day.of(5));
+}
 
 test "the file reads back as it was written" {
     var hist: History = .init(testing.allocator);
