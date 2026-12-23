@@ -23,6 +23,12 @@ pub fn premul(c: Color) Color {
     return .{ c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3] };
 }
 
+/// What `c` looks like over the solid colour `under`.
+pub fn over(c: Color, under: Color) Color {
+    const a = c[3];
+    return .{ c[0] * a + under[0] * (1 - a), c[1] * a + under[1] * (1 - a), c[2] * a + under[2] * (1 - a), 1 };
+}
+
 fn toLinear(v: f32) f32 {
     return if (v <= 0.04045) v / 12.92 else std.math.pow(f32, (v + 0.055) / 1.055, 2.4);
 }

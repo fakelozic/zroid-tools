@@ -27,15 +27,15 @@ typed() {
 }
 for r in $(seq 1 ${1:-5}); do
   for _ in 1 2; do tap 1010 196 theme; s 0.9; done                   # there and back
-  tap 813 2290 tasks; s 0.9
+  tap 540 2290 tasks; s 0.9
   swipe 540 1800 540 700 250 scroll; s 0.8
   swipe 540 700 540 1900 250 scroll; s 0.8
-  tap 971 2121 new-task ; s 1.5                                     # the sheet and its keyboard
+  tap 900 2290 new-task ; s 1.5                                     # the sheet and its keyboard
   typed "soak%s$r"; s 0.5
   tap 540 300 sheet-scrim; s 1.0                                    # closes the sheet and keyboard
   swipe 480 865 480 865 700 menu; s 0.6                             # held; stays open after lifting
   tap 540 300 menu-scrim; s 0.8
-  tap 271 2290 focus; s 0.9
+  tap 180 2290 focus; s 0.9
   swipe 713 1163 850 720 400 dial; s 0.6
   swipe 850 720 713 1163 400 dial; s 0.6
   echo "round $r done"

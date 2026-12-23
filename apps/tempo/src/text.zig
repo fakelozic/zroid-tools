@@ -74,7 +74,7 @@ const Spec = struct { face: FaceId, size: f32, tracking: f32 = 0, tabular: bool 
 
 const specs = std.enums.EnumArray(Style, Spec).init(.{
     .title = .{ .face = .semibold, .size = 28, .tracking = -0.02 },
-    .headline = .{ .face = .semibold, .size = 20, .tracking = -0.012 },
+    .headline = .{ .face = .semibold, .size = 23, .tracking = -0.014 },
     .timer = .{ .face = .display, .size = 84, .tabular = true, .digits_only = true, .tracking = -0.02 },
     .body = .{ .face = .regular, .size = 16, .subpixel = true },
     .body_med = .{ .face = .medium, .size = 16, .subpixel = true },

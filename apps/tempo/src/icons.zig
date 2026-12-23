@@ -20,6 +20,13 @@ pub const Id = enum(u8) {
     sun,
     moon,
     check,
+    clock_fill,
+    tasks_fill,
+    flag,
+    drop,
+    play,
+    pause,
+    pencil,
 };
 
 pub const count = std.enums.values(Id).len;
@@ -34,8 +41,9 @@ pub fn defaultDp(id: Id) f32 {
         .trash => 20,
         .grip => 20,
         .bell => 21,
-        .clock, .tasks, .sun, .moon => 22,
-        .plus => 24,
+        .flag, .pencil, .play, .pause => 20,
+        .sun, .moon, .drop => 22,
+        .clock, .tasks, .clock_fill, .tasks_fill, .plus => 25,
     };
 }
 
@@ -51,13 +59,9 @@ pub fn rasterize(id: Id, size: usize, acc: []f32, mask: []f32) void {
             ctx.strokePolyline(&.{ .{ 12.0, 7.2 }, .{ 12.0, 12.0 }, .{ 15.6, 13.8 } }, 1.95);
         },
         .tasks => {
-            // Lucide ListChecks-inspired balanced 3-row checklist.
-            ctx.strokePolyline(&.{ .{ 3.6, 6.8 }, .{ 5.4, 8.6 }, .{ 8.6, 5.2 } }, 1.9);
-            ctx.strokeLine(11.4, 7.0, 20.4, 7.0, 1.95);
-            ctx.fillCircle(5.6, 12.3, 1.45);
-            ctx.strokeLine(11.4, 12.3, 20.4, 12.3, 1.95);
-            ctx.fillCircle(5.6, 17.6, 1.45);
-            ctx.strokeLine(11.4, 17.6, 20.4, 17.6, 1.95);
+            // A box, ticked. Selected, it is solid and the tick is cut out of it.
+            ctx.roundBox(7.65, 3.6, 0.975);
+            ctx.strokePolyline(&.{ .{ 8.2, 12.3 }, .{ 10.9, 15.0 }, .{ 15.9, 9.4 } }, 1.95);
         },
         .plus => {
             ctx.strokeLine(5.4, 12.0, 18.6, 12.0, 2.35);
@@ -119,6 +123,38 @@ pub fn rasterize(id: Id, size: usize, acc: []f32, mask: []f32) void {
         .check => {
             ctx.strokePolyline(&.{ .{ 5.0, 12.6 }, .{ 9.8, 17.4 }, .{ 19.2, 7.2 } }, 2.65);
         },
+        .clock_fill => {
+            ctx.strokePolyline(&.{ .{ 12.0, 7.2 }, .{ 12.0, 12.0 }, .{ 15.6, 13.8 } }, 1.95);
+            ctx.cutFrom(9.575, 9.575);
+        },
+        .tasks_fill => {
+            ctx.strokePolyline(&.{ .{ 8.2, 12.3 }, .{ 10.9, 15.0 }, .{ 15.9, 9.4 } }, 2.1);
+            ctx.cutFrom(8.625, 4.575);
+        },
+        .flag => {
+            ctx.strokeLine(6.2, 4.2, 6.2, 20.0, 1.95);
+            ctx.fillPolygon(&.{ .{ 6.2, 4.4 }, .{ 18.8, 4.4 }, .{ 15.6, 8.9 }, .{ 18.8, 13.4 }, .{ 6.2, 13.4 } });
+            ctx.strokePolyline(&.{ .{ 6.2, 4.6 }, .{ 18.6, 4.6 }, .{ 15.6, 8.9 }, .{ 18.6, 13.2 }, .{ 6.2, 13.2 } }, 1.2);
+        },
+        .drop => {
+            var r = ctx.initRaster();
+            dropPath(&r, 0);
+            dropPath(&r, 1.95);
+            ctx.commit(&r);
+            ctx.strokeArc(12.0, 14.2, 3.0, std.math.pi * 0.52, std.math.pi * 0.98, 1.6);
+        },
+        .play => {
+            ctx.fillPolygon(&.{ .{ 8.2, 5.6 }, .{ 18.6, 12.0 }, .{ 8.2, 18.4 } });
+            ctx.strokePolyline(&.{ .{ 8.2, 5.6 }, .{ 18.6, 12.0 }, .{ 8.2, 18.4 }, .{ 8.2, 5.6 } }, 2.2);
+        },
+        .pause => {
+            ctx.strokeLine(8.4, 6.6, 8.4, 17.4, 3.6);
+            ctx.strokeLine(15.6, 6.6, 15.6, 17.4, 3.6);
+        },
+        .pencil => {
+            ctx.strokePolyline(&.{ .{ 4.6, 19.4 }, .{ 5.5, 15.2 }, .{ 15.9, 4.8 }, .{ 19.2, 8.1 }, .{ 8.8, 18.5 }, .{ 4.6, 19.4 } }, 1.85);
+            ctx.strokeLine(13.6, 7.1, 16.9, 10.4, 1.85);
+        },
     }
 }
 
@@ -176,6 +212,49 @@ const Ctx = struct {
         c.fillCircle(x1, y1, hw);
     }
 
+    fn fillPolygon(c: *Ctx, pts: []const [2]f32) void {
+        // Wound the way the other contours are.
+        var area: f32 = 0;
+        for (pts, 0..) |p, i| {
+            const q = pts[(i + 1) % pts.len];
+            area += p[0] * q[1] - q[0] * p[1];
+        }
+        var r = c.initRaster();
+        for (0..pts.len) |i| {
+            const p = pts[if (area > 0) i else pts.len - 1 - i];
+            if (i == 0) r.moveTo(p[0], p[1]) else r.lineTo(p[0], p[1]);
+        }
+        r.close();
+        c.commit(&r);
+    }
+
+    /// Distance (pixels) from pixel (`x`, `y`) to a box centred on the grid, `half` to a side,
+    /// with corners of radius `rad`.
+    fn boxDistance(c: *const Ctx, x: usize, y: usize, half: f32, rad: f32) f32 {
+        const qx = @abs(@as(f32, @floatFromInt(x)) + 0.5 - 12 * c.s) - (half - rad) * c.s;
+        const qy = @abs(@as(f32, @floatFromInt(y)) + 0.5 - 12 * c.s) - (half - rad) * c.s;
+        const ox = @max(qx, 0);
+        const oy = @max(qy, 0);
+        return @sqrt(ox * ox + oy * oy) + @min(@max(qx, qy), 0) - rad * c.s;
+    }
+
+    /// The outline of that box, `hw` to either side of its edge.
+    fn roundBox(c: *Ctx, half: f32, rad: f32, hw: f32) void {
+        for (0..c.size) |y| for (0..c.size) |x| {
+            const v = std.math.clamp(0.5 - (@abs(c.boxDistance(x, y, half, rad)) - hw * c.s), 0, 1);
+            const m = &c.mask[y * c.size + x];
+            m.* = @max(m.*, v);
+        };
+    }
+
+    /// The box, solid, with what is drawn so far cut out of it.
+    fn cutFrom(c: *Ctx, half: f32, rad: f32) void {
+        for (0..c.size) |y| for (0..c.size) |x| {
+            const m = &c.mask[y * c.size + x];
+            m.* = std.math.clamp(0.5 - c.boxDistance(x, y, half, rad), 0, 1) * (1 - m.*);
+        };
+    }
+
     fn strokePolyline(c: *Ctx, pts: []const [2]f32, width: f32) void {
         if (pts.len < 2) return;
         for (0..pts.len - 1) |i| {
@@ -196,6 +275,29 @@ const Ctx = struct {
     }
 
 };
+
+/// A drop, `in` smaller all round; wound the other way when it is a hole.
+fn dropPath(r: *Raster, in: f32) void {
+    const b = 20.6 - in;
+    const w = 7.0 - in;
+    const top = 3.0 + in * 1.55;
+    const mid: f32 = 13.9;
+    const k = 0.55228475;
+    if (in == 0) {
+        r.moveTo(12, top);
+        r.cubicTo(12 + w * 0.42, top + (mid - top) * 0.42, 12 + w, mid - (mid - top) * 0.36, 12 + w, mid);
+        r.cubicTo(12 + w, mid + (b - mid) * k, 12 + w * k, b, 12, b);
+        r.cubicTo(12 - w * k, b, 12 - w, mid + (b - mid) * k, 12 - w, mid);
+        r.cubicTo(12 - w, mid - (mid - top) * 0.36, 12 - w * 0.42, top + (mid - top) * 0.42, 12, top);
+    } else {
+        r.moveTo(12, top);
+        r.cubicTo(12 - w * 0.42, top + (mid - top) * 0.42, 12 - w, mid - (mid - top) * 0.36, 12 - w, mid);
+        r.cubicTo(12 - w, mid + (b - mid) * k, 12 - w * k, b, 12, b);
+        r.cubicTo(12 + w * k, b, 12 + w, mid + (b - mid) * k, 12 + w, mid);
+        r.cubicTo(12 + w, mid - (mid - top) * 0.36, 12 + w * 0.42, top + (mid - top) * 0.42, 12, top);
+    }
+    r.close();
+}
 
 fn addCircle(r: *Raster, cx: f32, cy: f32, rad: f32) void {
     const k = 0.55228475 * rad;

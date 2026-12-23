@@ -66,7 +66,7 @@ const App = struct {
     bars_light: ?bool = null,
     first_frame: bool = true,
     db: ?db_mod.Db = null,
-    /// `debug.tempo.demo 1` (light) or `2` (dark): a full made-up list for measuring. Nothing is
+    /// `debug.tempo.demo 1` (light), `2` (dark) or `3` (glass): a full made-up list for measuring. Nothing is
     /// read, saved or scheduled, so the real reminders can't be touched.
     demo: bool = false,
     /// While the keyboard animates in or out, its height is read every frame.
@@ -414,7 +414,7 @@ const App = struct {
         const sum0 = self.gpu.t_sum;
         self.gpu.render(&self.batch, self.ui.pal.bg, fade);
         // The first drawing command waits for a buffer to draw into.
-        self.queue.drew(self.gpu.t_sum[2] - sum0[2], self.period_ns);
+        self.queue.drew(self.gpu.wait_ns, self.period_ns);
         const swap_start = log.now();
         self.thread_ns_sum += log.threadCpu() - cpu_start;
         self.build_ns_sum += built - start;
@@ -540,7 +540,7 @@ const App = struct {
         if (c.__system_property_get("debug.tempo.demo", &prop) > 0 and prop[0] >= '1' and prop[0] <= '3') {
             self.demo = true;
             var st: State = .demo(wallMs());
-            st.dark = @intFromBool(prop[0] != '1');
+            st.dark = prop[0] - '1';
             self.ui = Ui.init(st);
             self.ui.dev = dev;
             log.warn("app: a made-up list, never saved (debug.tempo.demo)", .{});

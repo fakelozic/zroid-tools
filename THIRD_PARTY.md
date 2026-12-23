@@ -16,8 +16,6 @@ licences. Each is listed here with where it lives in this repository.
 - **Inter (SIL Open Font License 1.1):** `apps/tempo/src/fonts/Inter-*.ttf` and
   `InterDisplay-Light.ttf`, by Rasmus Andersson (<https://github.com/rsms/inter>), licence in
   `apps/tempo/src/fonts/LICENSE-Inter.txt`.
-- **Noto Serif (SIL Open Font License 1.1):** `apps/tempo/src/fonts/NotoSerif-Italic.ttf`,
-  licence in `apps/tempo/src/fonts/LICENSE-NotoSerif.txt`.
 
 ## still (`apps/still`)
 

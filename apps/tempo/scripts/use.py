@@ -9,7 +9,7 @@ themes, and taps after a rest. For each scene, two views of the same seconds:
   late    Tempo's own count (src/pacing.zig): callbacks that came a vsync or more late, and the
           CPU, swap and ready times per frame
 
-  use.py [--theme 1|2] [--scenes tabs,scroll,...] [--save FILE] [--times N] [--no-restart]
+  use.py [--theme 1|2|3] [--scenes tabs,scroll,...] [--save FILE] [--times N] [--no-restart]
 
 Runs on the made-up list (`debug.tempo.demo`), which is never saved, so the real reminders are
 not touched. Stops as soon as Tempo isn't in front. Tap positions are for a 1084x2412 screen."""
@@ -27,7 +27,7 @@ def guard():
         sys.exit("use: Tempo is not in front; stopping")
 
 
-FOCUS, TASKS, ADD = "input tap 271 2290", "input tap 813 2290", "input tap 971 2121"
+FOCUS, TASKS, ADD = "input tap 180 2290", "input tap 540 2290", "input tap 900 2290"
 UP, DOWN = "input swipe 540 1900 540 900 120", "input swipe 540 900 540 1900 120"
 # name: (before, the scene, how often, after)
 SCENES = {
@@ -47,7 +47,11 @@ def quant(values, p):
     return values[min(len(values) - 1, int(len(values) * p))] if values else 0.0
 
 
-def run(name, more):
+def present_expected(stats):
+    return stats.count("\n") > 40
+
+
+def run(name, more, again=True):
     before, body, times, after = SCENES[name]
     times = max(1, round(times * more))
     guard()
@@ -58,6 +62,11 @@ def run(name, more):
              f"for i in $(seq {times}); do {body}; done; {after or 'true'}; sleep 0.5; kill $S; echo =LOG=; logcat -d -s tempo:V")
     guard()
     stats, _, log = out.partition("=LOG=")
+    if present_expected(stats) and " work: " not in log:
+        # Now and then logcat gives back nothing; zeros would read as a perfect score.
+        if again:
+            return run(name, more, False)
+        sys.exit(f"use: no log from Tempo for {name}")
     present = sorted({int(f[1]) for f in (l.split() for l in stats.splitlines()) if len(f) == 3 and 0 < int(f[1]) < 9e18})
     # Each frame says when it should be on screen. In a gap between two pictures, every refresh a
     # frame was due at is a held one; with none due, Tempo was at rest (or a finger was still).
@@ -87,7 +96,7 @@ def run(name, more):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--theme", default="2", choices="12")
+    ap.add_argument("--theme", default="3", choices="123")
     ap.add_argument("--scenes", default=",".join(SCENES))
     ap.add_argument("--save")
     ap.add_argument("--times", type=float, default=0.5, help="1 is about two minutes, the default half that")

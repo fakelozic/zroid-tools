@@ -11,12 +11,16 @@ const log = @import("log.zig");
 const color = @import("color.zig");
 const Color = color.Color;
 const shaders = @import("shaders.zig");
+const Blur = @import("blur.zig").Blur;
+pub const Room = shaders.Room;
 
 /// `fill` is the flat inside of a big `rect` (see `Batch.pushRect`): its colour, with no edge.
 pub const Kind = enum(u8) { rect = 0, shadow = 1, glyph = 2, arc = 3, line = 4, fill = 5 };
 
 const flag_squircle = shaders.flag_squircle;
 const flag_fade = shaders.flag_fade;
+const flag_gradient = shaders.flag_gradient;
+const flag_veil = shaders.flag_veil;
 
 pub const Instance = extern struct {
     /// x, y, w, h in device pixels.
@@ -34,7 +38,11 @@ pub const Instance = extern struct {
     clip: [4]f32,
 };
 
-pub const max_instances = 4096;
+const blur_views = @import("blur.zig").veils;
+/// A blurred view of the shapes before `from`, over `area` (x0, y0, x1, y1).
+const Veil = struct { from: usize, area: [4]f32, steps: usize };
+
+pub const max_instances = 2048;
 /// The instance buffer is a ring of this many frames' parts, each fenced: a frame writes its
 /// part straight into the buffer (unsynchronised map) once the GPU is done with it.
 const ring_parts = 3;
@@ -63,6 +71,12 @@ pub const Batch = struct {
     clip: [4]f32 = .{ -1e6, -1e6, 1e6, 1e6 },
     /// Instances added now fade near the scroll viewport's ends.
     fade: bool = false,
+    /// The Glass look's backdrop, `room_alpha` of it over the clear colour.
+    room: ?Room = null,
+    room_alpha: f32 = 0,
+    /// The blurred views the panes after them show (see `veil`).
+    veils: [blur_views]Veil = undefined,
+    veil_len: usize = 0,
     /// Multiplies every colour's alpha.
     opacity: f32 = 1,
     /// Scale about a point, then move (for press feedback and sliding sheets).
@@ -78,6 +92,8 @@ pub const Batch = struct {
         b.len = 0;
         b.clip = .{ -1e6, -1e6, 1e6, 1e6 };
         b.fade = false;
+        b.room = null;
+        b.veil_len = 0;
         b.opacity = 1;
         b.resetTransform();
     }
@@ -96,6 +112,40 @@ pub const Batch = struct {
             if (x1 > x0 and y1 > y0) out[@min(kind, 5)] += (x1 - x0) * (y1 - y0);
         }
         return out;
+    }
+
+    /// Everything drawn so far, blurred: over `area` (x, y, w, h), `alpha` of it, tinted. It
+    /// comes in over the pane's first `ramp` pixels. `deep`: blurred past recognition.
+    pub fn veil(b: *Batch, area: [4]f32, tint: Color, alpha: f32, ramp: f32, deep: bool) void {
+        if (b.veil_len == b.veils.len or alpha < 0.004) return;
+        // The blur reaches a little past what is shown.
+        const reach = 64;
+        b.veils[b.veil_len] = .{
+            .from = b.len,
+            .area = .{ area[0] - reach, area[1] - reach, area[0] + area[2] + reach, area[1] + area[3] + reach },
+            .steps = if (deep) 3 else 2,
+        };
+        b.veil_len += 1;
+        b.push(.{
+            .rect = area,
+            .radii = @splat(0),
+            .fill = color.premul(tint),
+            .border = @splat(0),
+            .params = .{ ramp, @floatFromInt(@intFromEnum(Kind.fill)), std.math.clamp(alpha, 0, 1), flag_veil },
+            .extra = @splat(0),
+            .clip = .{ -1e6, -1e6, 1e6, 1e6 },
+        });
+    }
+
+    /// How many instances, from the first, a veil hides completely on a `w` x `h` screen.
+    fn hidden(b: *const Batch, w: f32, h: f32) usize {
+        var n: usize = 0;
+        for (b.veils[0..b.veil_len]) |v| {
+            const it = &b.items[@min(v.from, max_instances - 1)];
+            const r = it.rect;
+            if (it.params[0] == 0 and it.params[2] >= 0.999 and r[0] <= 0 and r[1] <= 0 and r[2] >= w and r[3] >= h) n = v.from;
+        }
+        return n;
     }
 
     pub fn resetTransform(b: *Batch) void {
@@ -249,6 +299,19 @@ pub const Batch = struct {
         });
     }
 
+    /// A rounded box from colour `k` at its left edge to `k2` at its right.
+    pub fn gradient(b: *Batch, r: [4]f32, radius: f32, k: Color, k2: Color) void {
+        b.pushRect(.{
+            .rect = b.mapRect(r),
+            .radii = @splat(radius * b.sx),
+            .fill = b.col(k),
+            .border = b.col(k2),
+            .params = .{ 0, @floatFromInt(@intFromEnum(Kind.rect)), 0, b.flags(flag_squircle + flag_gradient) },
+            .extra = @splat(0),
+            .clip = b.clip,
+        });
+    }
+
     /// The soft shadow a box `r` with corner `radius` casts, blurred by `sigma` pixels.
     pub fn shadow(b: *Batch, r: [4]f32, radius: f32, sigma: f32, k: Color) void {
         if (exp == 1) return;
@@ -318,10 +381,10 @@ pub const Batch = struct {
     }
 
     /// An arc around (`cx`, `cy`) of `radius` (its centre line), `width` wide, from `a0` to `a1`
-    /// radians clockwise from twelve o'clock, with round ends.
-    pub fn arc(b: *Batch, cx: f32, cy: f32, radius: f32, width: f32, a0: f32, a1: f32, k: Color) void {
+    /// radians clockwise from twelve o'clock, with round ends, and from colour `k` to `k2`.
+    pub fn arc(b: *Batch, cx: f32, cy: f32, radius: f32, width: f32, a0: f32, a1: f32, k: Color, k2: Color) void {
         const reach = radius + width / 2 + 1;
-        b.arcOne(cx, cy, radius, width, a0, a1, k, reach);
+        b.arcOne(cx, cy, radius, width, a0, a1, k, k2, reach);
         // A big ring's quad is mostly its empty middle and corners: shade only slabs that
         // hold the ring itself.
         const hole = radius - width / 2 - 1;
@@ -333,13 +396,13 @@ pub const Batch = struct {
         }
     }
 
-    fn arcOne(b: *Batch, cx: f32, cy: f32, radius: f32, width: f32, a0: f32, a1: f32, k: Color, reach: f32) void {
+    fn arcOne(b: *Batch, cx: f32, cy: f32, radius: f32, width: f32, a0: f32, a1: f32, k: Color, k2: Color, reach: f32) void {
         b.push(.{
             .rect = b.mapRect(.{ cx - reach, cy - reach, reach * 2, reach * 2 }),
             .radii = @splat(0),
             .fill = b.col(k),
-            .border = @splat(0),
-            .params = .{ 0, @floatFromInt(@intFromEnum(Kind.arc)), 0, b.flags(0) },
+            .border = b.col(k2),
+            .params = .{ 0, @floatFromInt(@intFromEnum(Kind.arc)), 0, b.flags(if (std.meta.eql(k, k2)) 0 else flag_gradient) },
             .extra = .{ a0, a1, radius * b.sx, width * b.sx },
             .clip = b.clip,
         });
@@ -410,6 +473,11 @@ pub const Gpu = struct {
     u_fade: c.GLint = 0,
     u_atlas: c.GLint = 0,
     u_bg_luma: c.GLint = 0,
+    u_fc: c.GLint = 0,
+    u_veil: c.GLint = 0,
+    blur: Blur = .{},
+    /// Veils made anew by the last frame.
+    veils_made: u32 = 0,
     atlas: c.GLuint = 0,
     atlas_w: u32 = 0,
     atlas_h: u32 = 0,
@@ -418,6 +486,7 @@ pub const Gpu = struct {
     sh_prog: c.GLuint = 0,
     sh_screen: c.GLint = 0,
     sh_fade: c.GLint = 0,
+    sh_fc: c.GLint = 0,
     /// Submission time split since the last report: timer read, upload, draw, swap.
     t_sum: [4]u64 = @splat(0),
     ring_i: usize = 0,
@@ -441,6 +510,7 @@ pub const Gpu = struct {
     gpu_ns: u64 = 0,
     gpu_fresh: bool = false,
     draw_calls: u32 = 0,
+    wait_ns: u64 = 0,
 
     pub fn ready(g: *const Gpu) bool {
         return g.surface != null;
@@ -504,6 +574,7 @@ pub const Gpu = struct {
             if (g.quad_vbo != 0) c.glDeleteBuffers(1, &g.quad_vbo);
             if (g.vao != 0) c.glDeleteVertexArrays(1, &g.vao);
             if (g.prog != 0) c.glDeleteProgram(g.prog);
+            g.blur.deinit();
             if (g.sh_prog != 0) c.glDeleteProgram(g.sh_prog);
             g.prog = 0;
             g.sh_prog = 0;
@@ -554,10 +625,14 @@ pub const Gpu = struct {
         g.u_screen = c.glGetUniformLocation(g.prog, "u_screen");
         g.u_fade = c.glGetUniformLocation(g.prog, "u_fade");
         g.u_atlas = c.glGetUniformLocation(g.prog, "u_atlas");
+        g.u_fc = c.glGetUniformLocation(g.prog, "u_fc");
+        g.u_veil = c.glGetUniformLocation(g.prog, "u_veil");
         g.u_bg_luma = c.glGetUniformLocation(g.prog, "u_bg_luma");
         g.sh_prog = try program(shaders.vertex_src, shaders.shadow_fs);
         g.sh_screen = c.glGetUniformLocation(g.sh_prog, "u_screen");
         g.sh_fade = c.glGetUniformLocation(g.sh_prog, "u_fade");
+        g.sh_fc = c.glGetUniformLocation(g.sh_prog, "u_fc");
+        try g.blur.build(program);
 
         c.glGenVertexArrays(1, &g.vao);
         c.glBindVertexArray(g.vao);
@@ -627,12 +702,15 @@ pub const Gpu = struct {
         c.glBindVertexBuffer(1, g.inst_vbo, @intCast((g.ring_i * max_instances + first) * @sizeOf(Instance)), @sizeOf(Instance));
     }
 
-    fn bindUniforms(g: *Gpu, fade: [4]f32, bg_luma: f32) void {
+    fn bindUniforms(g: *Gpu, fade: [4]f32, bg_luma: f32, fc: f32) void {
         c.glUseProgram(g.sh_prog);
         // The vertex stage's u_screen too: it is the same shader, linked twice.
         c.glUniform2f(g.sh_screen, g.width, g.height);
         c.glUniform4f(g.sh_fade, fade[0], fade[1], fade[2], fade[3]);
+        c.glUniform1f(g.sh_fc, fc);
         c.glUseProgram(g.prog);
+        c.glUniform1f(g.u_fc, fc);
+        c.glUniform1i(g.u_veil, 1);
         c.glUniform2f(g.u_screen, g.width, g.height);
         c.glUniform4f(g.u_fade, fade[0], fade[1], fade[2], fade[3]);
         c.glUniform1f(g.u_bg_luma, bg_luma);
@@ -645,16 +723,21 @@ pub const Gpu = struct {
         return if (it.params[1] == @as(f32, @floatFromInt(@intFromEnum(Kind.shadow)))) g.sh_prog else g.prog;
     }
 
-    /// Draws the instances in order, switching to the shadow program for each run of shadows
-    /// (painter's order is kept: runs are drawn one after another). Returns the draw calls made.
-    fn drawAll(g: *Gpu, items: []const Instance) u32 {
+    /// Draws instances [`from`, `to`) in order, switching to the shadow program for each run of
+    /// shadows (painter's order is kept: runs are drawn one after another), and to the next veil
+    /// where one begins. Returns the draw calls made.
+    fn drawItems(g: *Gpu, batch: *const Batch, from: usize, to: usize) u32 {
+        const items = batch.items[0..to];
         var calls: u32 = 0;
-        var i: usize = 0;
+        var i = from;
         var bound: c.GLuint = g.prog;
-        while (i < items.len) {
+        var next_veil: usize = 0;
+        while (i < to) {
             const p = g.programFor(&items[i]);
+            while (next_veil < batch.veil_len and batch.veils[next_veil].from <= i) : (next_veil += 1) g.blur.bind(next_veil);
+            const until = if (next_veil < batch.veil_len) @min(batch.veils[next_veil].from, to) else to;
             var j = i + 1;
-            while (j < items.len and g.programFor(&items[j]) == p) j += 1;
+            while (j < until and g.programFor(&items[j]) == p) j += 1;
             if (p != bound) c.glUseProgram(p);
             bound = p;
             g.bindInstSlice(i);
@@ -665,7 +748,49 @@ pub const Gpu = struct {
         return calls;
     }
 
-    /// Draws the batch onto a cleared screen, in one pass.
+    /// Makes veil `k` if anything it shows has changed since it was last made.
+    fn makeVeil(g: *Gpu, batch: *const Batch, k: usize, clear: Color, fade: [4]f32, luma: f32) void {
+        const v = &batch.veils[k];
+        var hash = std.hash.Wyhash.init(k);
+        hash.update(std.mem.asBytes(&.{ v.area, clear, fade, [4]f32{ batch.room_alpha, g.width, g.height, @floatFromInt(v.steps) } }));
+        if (batch.room) |*r| hash.update(std.mem.asBytes(r));
+        if (k > 0) hash.update(std.mem.asBytes(&g.blur.made[k - 1]));
+        for (batch.items[0..v.from]) |*it| {
+            const box = shadedBox(it);
+            if (box[0] < v.area[2] and box[2] > v.area[0] and box[1] < v.area[3] and box[3] > v.area[1] and box[0] < box[2] and box[1] < box[3])
+                hash.update(std.mem.asBytes(it));
+        }
+        const now = hash.final() | 1;
+        if (g.blur.made[k] == now) return;
+        g.blur.begin(@intFromFloat(g.width), @intFromFloat(g.height), v.area);
+        g.blur.made[k] = now;
+        g.background(batch, clear);
+        g.bindUniforms(fade, luma, 4);
+        g.draw_calls += g.drawItems(batch, 0, v.from);
+        g.blur.finish(k, v.area, v.steps);
+        g.veils_made += 1;
+    }
+
+    fn background(g: *Gpu, batch: *const Batch, clear: Color) void {
+        c.glClearColor(clear[0], clear[1], clear[2], 1);
+        c.glClear(c.GL_COLOR_BUFFER_BIT);
+        if (batch.room != null) g.blur.drawRoom(batch.room_alpha);
+    }
+
+    /// The box (x0, y0, x1, y1) shaded for an instance, as the vertex shader pads and clips it.
+    fn shadedBox(it: *const Instance) [4]f32 {
+        const kind: u8 = @intFromFloat(it.params[1] + 0.5);
+        const pad: f32 = if (kind == 1) it.params[2] * 2.5 + 1 else if (kind == 2 or kind == 5) 0 else 1;
+        return .{
+            @max(it.rect[0] - pad, it.clip[0]),
+            @max(it.rect[1] - pad, it.clip[1]),
+            @min(it.rect[0] + it.rect[2] + pad, it.clip[2]),
+            @min(it.rect[1] + it.rect[3] + pad, it.clip[3]),
+        };
+    }
+
+    /// Draws the batch: first the veils that need it, small and off screen, then the screen, in one
+    /// pass. `g.wait_ns` is how long the window took to hand over a buffer.
     pub fn render(g: *Gpu, batch: *const Batch, clear: Color, fade: [4]f32) void {
         const t0 = log.now();
         g.readTimer();
@@ -697,11 +822,25 @@ pub const Gpu = struct {
         }
         const t2 = log.now();
 
-        c.glViewport(0, 0, @intFromFloat(g.width), @intFromFloat(g.height));
-        c.glClearColor(clear[0], clear[1], clear[2], 1);
-        c.glClear(c.GL_COLOR_BUFFER_BIT);
-        g.bindUniforms(fade, 0.2126 * clear[0] + 0.7152 * clear[1] + 0.0722 * clear[2]);
-        g.draw_calls = g.drawAll(batch.items[0..batch.len]);
+        g.draw_calls = 0;
+        g.veils_made = 0;
+        const luma = 0.2126 * clear[0] + 0.7152 * clear[1] + 0.0722 * clear[2];
+        const w: i32 = @intFromFloat(g.width);
+        const h: i32 = @intFromFloat(g.height);
+        if (batch.room) |*r| g.blur.light_room(r, w, h);
+        for (0..batch.veil_len) |k| g.makeVeil(batch, k, clear, fade, luma);
+        c.glBindFramebuffer(c.GL_FRAMEBUFFER, 0);
+        c.glViewport(0, 0, w, h);
+        const t_wait = log.now();
+        // Under a veil that hides the whole screen nothing needs drawing.
+        const first = batch.hidden(g.width, g.height);
+        if (first == 0) g.background(batch, clear) else {
+            c.glClearColor(clear[0], clear[1], clear[2], 1);
+            c.glClear(c.GL_COLOR_BUFFER_BIT);
+        }
+        g.bindUniforms(fade, luma, 1);
+        g.draw_calls += g.drawItems(batch, first, batch.len);
+        g.wait_ns = log.now() - t_wait;
         if (g.fences[g.ring_i]) |old| c.glDeleteSync(old);
         g.fences[g.ring_i] = c.glFenceSync(c.GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         const t3 = log.now();

@@ -8,6 +8,10 @@ const std = @import("std");
 pub const flag_squircle: f32 = 1;
 /// Fades near the scroll viewport's ends.
 pub const flag_fade: f32 = 2;
+/// From the fill at the left edge to the border's colour at the right.
+pub const flag_gradient: f32 = 4;
+/// A flat pane that shows the blurred page through its tint (`Batch.veil`).
+pub const flag_veil: f32 = 8;
 
 /// Text gamma (coverage exponent), light (0) to dark (1): on a light page 0.92 gives crisp stems;
 /// on a dark one 0.58 makes up for blending in sRGB, so white curves don't break into steps.
@@ -78,7 +82,8 @@ pub const vertex_src =
     \\  v_b = uvec4(packUnorm4x8(i_fill), packUnorm4x8(i_border),
     \\              packUnorm4x8(clamp(i_radii / rmax, 0.0, 1.0)),
     \\              uint(kind) | (uint(i_params.w + 0.5) << 4));
-    \\  if (kind == 0 || kind == 5) v_a = vec4(hs, i_params.x, rmax);
+    \\  if (kind == 0) v_a = vec4(hs, i_params.x, rmax);
+    \\  else if (kind == 5) v_a = vec4(hs, i_params.xz);
     \\  else if (kind == 1) v_a = vec4(hs, i_params.z, min(i_radii.x, rmax));
     \\  else if (kind == 2) {
     \\    v_q = mix(i_extra.xy, i_extra.zw, (p - i_rect.xy) / i_rect.zw);
@@ -98,6 +103,9 @@ pub const fragment_src =
     \\precision highp int;
     \\uniform vec2 u_screen;
     \\uniform vec4 u_fade;
+    \\// Screen pixels per pixel here: 1, or 4 while the page is redrawn small for a veil.
+    \\uniform float u_fc;
+    \\uniform mediump sampler2D u_veil;
     \\// How bright the page is (0..1): edges are smoothed against it.
     \\uniform mediump float u_bg_luma;
     \\uniform highp sampler2D u_atlas;
@@ -125,6 +133,14 @@ pub const fragment_src =
     \\  mediump vec4 col = unpackUnorm4x8(v_b.x);
     \\  mediump float cov = 1.0;
     \\  vec2 q = v_q;
+    \\  if ((flags & 4u) != 0u && kind != 3u) col = mix(col, unpackUnorm4x8(v_b.y), clamp(q.x / (2.0 * v_a.x) + 0.5, 0.0, 1.0));
+    \\  if ((flags & 8u) != 0u) {
+    \\    // The blurred page, a little more vivid, under the tint; it comes in over `v_a.z` pixels.
+    \\    mediump vec3 bg = texture(u_veil, gl_FragCoord.xy * u_fc / u_screen).rgb;
+    \\    bg = clamp(mix(vec3(dot(bg, vec3(0.2126, 0.7152, 0.0722))), bg, 1.25), 0.0, 1.0);
+    \\    col = vec4(col.rgb + bg * (1.0 - col.a), 1.0);
+    \\    cov = v_a.w * (v_a.z > 0.0 ? smoothstep(0.0, v_a.z, q.y + v_a.y) : 1.0);
+    \\  }
     \\  // Kind 5, the flat inside of a big box, is its colour and nothing else.
     \\  if (kind == 0u) {
     \\    vec2 hs = v_a.xy;
@@ -164,6 +180,12 @@ pub const fragment_src =
     \\        d = min(length(q - c0), length(q - c1)) - hw;
     \\      }
     \\    }
+    \\    // Two colours: from one end of the arc to the other, and on past it in the round ends.
+    \\    if ((flags & 4u) != 0u) {
+    \\      float at = mod(atan(q.x, -q.y) - v_a.x, 6.2831853) / max(v_a.y - v_a.x, 0.001);
+    \\      if (at > 1.0) at = at * (v_a.y - v_a.x) > (6.2831853 + v_a.y - v_a.x) * 0.5 ? 0.0 : 1.0;
+    \\      col = mix(col, unpackUnorm4x8(v_b.y), at);
+    \\    }
     \\    cov = aa(d);
     \\  } else if (kind == 4u) {
     \\    vec2 ba = v_a.xy;
@@ -179,7 +201,7 @@ pub const fragment_src =
     \\    cov = pow(cov, g);
     \\  }
     \\  if ((flags & 2u) != 0u) {
-    \\    float y = u_screen.y - gl_FragCoord.y;
+    \\    float y = u_screen.y - gl_FragCoord.y * u_fc;
     \\    cov *= smoothstep(u_fade.x, u_fade.x + u_fade.y, y) * (1.0 - smoothstep(u_fade.z - u_fade.w, u_fade.z, y));
     \\  }
     \\  o = col * cov;
@@ -194,6 +216,7 @@ pub const shadow_fs =
     \\precision highp int;
     \\uniform vec2 u_screen;
     \\uniform vec4 u_fade;
+    \\uniform float u_fc;
     \\in vec2 v_q;
     \\flat in vec4 v_a;
     \\flat in highp uvec4 v_b;
@@ -225,10 +248,116 @@ pub const shadow_fs =
     \\    cov = 0.25 * (ex.x - ex.y) * (ey.x - ey.y);
     \\  }
     \\  if (((v_b.w >> 4) & 2u) != 0u) {
-    \\    float y = u_screen.y - gl_FragCoord.y;
+    \\    float y = u_screen.y - gl_FragCoord.y * u_fc;
     \\    cov *= smoothstep(u_fade.x, u_fade.x + u_fade.y, y) * (1.0 - smoothstep(u_fade.z - u_fade.w, u_fade.z, y));
     \\  }
     \\  o = unpackUnorm4x8(v_b.x) * cov;
+    \\}
+;
+
+// ---------------------------------------------------------------------------------------------
+// Glass: the room, and the blur (blur.zig).
+
+/// The room behind the Glass look: a gradient from top to bottom and three soft lights on it.
+pub const Room = extern struct {
+    top: [3]f32,
+    bottom: [3]f32,
+    /// Per light: its centre (0..1 of the screen, y down) and 1/r² (r in screen widths).
+    pool: [3][3]f32,
+    /// Per light: what it adds.
+    pool_col: [3][3]f32,
+    /// Screen height / width, so the lights stay round.
+    ratio: f32,
+
+    /// What `room_fs` works out at (`u`, `v`), y down.
+    pub fn at(r: *const Room, u: f32, v: f32) [3]f32 {
+        var out: [3]f32 = undefined;
+        for (&out, r.top, r.bottom) |*o, a, b| o.* = a + (b - a) * v;
+        for (r.pool, r.pool_col) |p, col| {
+            const dx = u - p[0];
+            const dy = (v - p[1]) * r.ratio;
+            const k = @exp2(-(dx * dx + dy * dy) * p[2]);
+            for (&out, col) |*o, add| o.* += add * k;
+        }
+        return out;
+    }
+};
+
+pub const screen_vs =
+    \\#version 320 es
+    \\out highp vec2 v_uv;
+    \\void main() {
+    \\  vec2 p = vec2(float((gl_VertexID & 1) * 2), float(gl_VertexID & 2));
+    \\  v_uv = p;
+    \\  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+    \\}
+;
+
+pub const room_fs =
+    \\#version 320 es
+    \\precision highp float;
+    \\uniform vec3 u_top;
+    \\uniform vec3 u_bottom;
+    \\uniform vec3 u_pool[3];
+    \\uniform vec3 u_pool_col[3];
+    \\uniform float u_ratio;
+    \\in vec2 v_uv;
+    \\out vec4 o;
+    \\void main() {
+    \\  vec2 uv = vec2(v_uv.x, 1.0 - v_uv.y);
+    \\  vec3 c = mix(u_top, u_bottom, uv.y);
+    \\  for (int i = 0; i < 3; i++) {
+    \\    vec2 d = vec2(uv.x - u_pool[i].x, (uv.y - u_pool[i].y) * u_ratio);
+    \\    c += u_pool_col[i] * exp2(-dot(d, d) * u_pool[i].z);
+    \\  }
+    \\  // Half a step of noise either way: 8 bits would show bands in the dark.
+    \\  float n = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    \\  o = vec4(c + (n - 0.5) / 255.0, 1.0);
+    \\}
+;
+
+/// The room over the screen, with its own half step of noise.
+pub const stretch_fs =
+    \\#version 320 es
+    \\precision mediump float;
+    \\uniform sampler2D u_tex;
+    \\uniform vec2 u_at;
+    \\in highp vec2 v_uv;
+    \\out vec4 o;
+    \\void main() {
+    \\  highp vec2 px = fract(gl_FragCoord.xy * 0.5);
+    \\  o = vec4(texture(u_tex, v_uv).rgb + (px.x * 0.5 + px.y * 0.25 - 0.375) / 255.0, 1.0) * u_at.x;
+    \\}
+;
+
+/// Dual Kawase, down and up: `u_at` is one texel of what is read.
+pub const down_fs =
+    \\#version 320 es
+    \\precision mediump float;
+    \\uniform sampler2D u_tex;
+    \\uniform highp vec2 u_at;
+    \\in highp vec2 v_uv;
+    \\out vec4 o;
+    \\void main() {
+    \\  o = (texture(u_tex, v_uv) * 4.0 + texture(u_tex, v_uv - u_at) + texture(u_tex, v_uv + u_at)
+    \\     + texture(u_tex, v_uv + vec2(u_at.x, -u_at.y)) + texture(u_tex, v_uv + vec2(-u_at.x, u_at.y))) * 0.125;
+    \\}
+;
+
+pub const up_fs =
+    \\#version 320 es
+    \\precision mediump float;
+    \\uniform sampler2D u_tex;
+    \\uniform highp vec2 u_at;
+    \\in highp vec2 v_uv;
+    \\out vec4 o;
+    \\void main() {
+    \\  highp vec2 a = u_at;
+    \\  vec4 s = texture(u_tex, v_uv + vec2(-a.x * 2.0, 0.0)) + texture(u_tex, v_uv + vec2(0.0, a.y * 2.0))
+    \\         + texture(u_tex, v_uv + vec2(a.x * 2.0, 0.0)) + texture(u_tex, v_uv + vec2(0.0, -a.y * 2.0));
+    \\  s += (texture(u_tex, v_uv + vec2(-a.x, a.y)) + texture(u_tex, v_uv + a)
+    \\      + texture(u_tex, v_uv + vec2(a.x, -a.y)) + texture(u_tex, v_uv - a)) * 2.0;
+    \\  o = s / 12.0;
     \\}
 ;
 
@@ -292,11 +421,11 @@ test "tolerance 14 halves the flattening error of big glyph curves" {
 }
 
 test "shaders: one version line first, and the uniforms gpu.zig looks up are declared" {
-    for ([_][:0]const u8{ vertex_src, fragment_src, shadow_fs }) |s| {
+    for ([_][:0]const u8{ vertex_src, fragment_src, shadow_fs, screen_vs, room_fs, stretch_fs, down_fs, up_fs }) |s| {
         try testing.expect(std.mem.startsWith(u8, s, "#version 320 es\n"));
         try testing.expectEqual(@as(usize, 1), std.mem.count(u8, s, "#version"));
         try testing.expectEqual(std.mem.count(u8, s, "{"), std.mem.count(u8, s, "}"));
     }
-    for ([_][]const u8{ "u_screen", "u_fade", "u_bg_luma", "u_atlas" }) |u| try testing.expect(std.mem.indexOf(u8, fragment_src, u) != null);
-    for ([_][]const u8{ "u_screen", "u_fade" }) |u| try testing.expect(std.mem.indexOf(u8, shadow_fs, u) != null);
+    for ([_][]const u8{ "u_screen", "u_fade", "u_fc", "u_bg_luma", "u_atlas", "u_veil" }) |u| try testing.expect(std.mem.indexOf(u8, fragment_src, u) != null);
+    for ([_][]const u8{ "u_screen", "u_fade", "u_fc" }) |u| try testing.expect(std.mem.indexOf(u8, shadow_fs, u) != null);
 }

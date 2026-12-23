@@ -113,6 +113,13 @@ pub const Anim = struct {
         a.settled = false;
     }
 
+    /// `to`, with another spring from here on.
+    pub fn toBy(a: *Anim, target: f32, spring: Spring, now: u64) void {
+        const s = a.state(now);
+        const here = a.target + s[0];
+        a.* = .{ .target = target, .x0 = here - target, .v0 = s[1], .t0 = now, .spring = spring, .eps = a.eps, .settled = false };
+    }
+
     /// Jumps there, no motion.
     pub fn set(a: *Anim, value: f32) void {
         a.target = value;

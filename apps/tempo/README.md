@@ -22,14 +22,17 @@ The app uses Zig 0.17.1 and OpenGL ES. zui reads the fonts and rasterises
     it): it writes each press as a line to `files/actions.txt`, which Tempo applies when it comes
     back (`State.applyActions`). +15 min also sets the next alarm straight away.
   - On a locked phone it's only a notification; Tempo doesn't open over the lock screen.
-- **One instanced draw call per frame** with OpenGL ES 3.2: rounded boxes, shadows, rings and
-  text as signed-distance shapes, plus a frosted-glass blur.
+- **A few instanced draw calls per frame** with OpenGL ES 3.2: rounded boxes, shadows, rings and
+  text as signed-distance shapes.
+- **Three looks:** Light, Dark and Glass. Glass blurs what lies under the bar and behind menus;
+  the blur is made small, and again only when what it shows has changed (`src/blur.zig`).
 - **Text and icons rasterised in Zig** from TrueType fonts and vector paths, into one atlas.
-- **Gestures:** press-hold-slide menus, swipe to complete or delete, drag to reorder,
-  hold-to-confirm, and springs for motion.
+- **Gestures:** press-hold-slide menus, swipe to complete or delete, drag to reorder, and springs
+  for motion.
 - **Storage:** SQLite in WAL mode.
 - **Frame pacing:** Choreographer vsync. It only draws when something changed or is moving, and
-  asks for the display's highest refresh rate.
+  asks for the display's highest refresh rate. When finished pictures pile up waiting to be shown,
+  it leaves one refresh out so touches show at once again (`src/queue.zig`).
 
 ## Tested on
 
@@ -83,6 +86,7 @@ positions are for a 1080×2400 screen.
 
 | Script | What it does |
 | --- | --- |
+| `scripts/use.py` | goes through everything Tempo does on a made-up list, in one of the three looks, and counts late and held frames. Start here |
 | `scripts/hold.sh` | opens the perf panel, holds the top refresh rate for a few seconds, prints the timings |
 | `scripts/spin.sh` | redraws a still screen every vsync and prints its steady cost |
 | `scripts/measure.sh` | restarts Tempo with a numbered shader experiment and prints the timings |
@@ -115,7 +119,7 @@ icons share, and then draws each string as glyph instances in the frame's single
   Layout follows zui's rules: kerning, letter spacing, tabular digits centred in the widest
   digit's width and never kerned (so the timer keeps one width as it counts), and a "…" kerned
   against the text it ends; when not even "…" fits, nothing is drawn.
-- **Tempo's own:** the twelve styles, the atlas (glyphs at whole device pixels, four quarter-pixel
+- **Tempo's own:** the nine styles, the atlas (glyphs at whole device pixels, four quarter-pixel
   phases for the interface sizes, curves cut finer than zui's default), cap heights, a fixed
   character set (Latin, plus · – — … • × → ’ “ ” °) with "?" for anything else, tracking between
   letters only, and no space before a "…".
@@ -131,11 +135,13 @@ icons share, and then draws each string as glyph instances in the frame's single
 | `src/main.zig` | Android's callbacks, handed to the app's thread |
 | `src/app.zig` | the app's thread: looper, touch, keys, vsync |
 | `src/ui.zig` | the Focus and Tasks screens, immediate mode |
-| `src/gpu.zig` | EGL and OpenGL ES 3.2: the instanced shape shader and the blur |
-| `src/glass_upgrade.zig` | frosted-glass shaders, material tokens and the sharpness fixes |
+| `src/gpu.zig` | EGL and OpenGL ES 3.2: one buffer of shapes, drawn in order |
+| `src/shaders.zig` | the shaders |
+| `src/blur.zig` | the Glass look's lit room and its blurred views of the page |
+| `src/queue.zig` | notices finished pictures waiting to be shown, and lets them drain |
 | `src/text.zig` | the text atlas, measuring, cutting with "…" and drawing, on zui's fonts |
 | `src/icons.zig` | vector icons, rasterised into the atlas at startup |
-| `src/theme.zig`, `src/color.zig` | the three themes (Paper, Dark, Frosted) and OKLab colour mixing |
+| `src/theme.zig`, `src/color.zig` | the three themes (Light, Dark, Glass) and OKLab colour mixing |
 | `src/motion.zig` | springs, rubber-band scrolling and velocity tracking |
 | `src/intent.zig` | gesture state machines and reminder times |
 | `src/editor.zig` | the soft keyboard, through a hidden Android `EditText` |
@@ -160,7 +166,5 @@ icons share, and then draws each string as glyph instances in the frame's single
 - `third_party/sqlite3.c`, `sqlite3.h`: the SQLite 3.55.0 amalgamation, in the public domain.
 - `src/fonts/Inter-*.ttf`, `InterDisplay-Light.ttf`: Inter, under the SIL Open Font License
   (`src/fonts/LICENSE-Inter.txt`).
-- `src/fonts/NotoSerif-Italic.ttf`: Noto Serif, under the SIL Open Font License
-  (`src/fonts/LICENSE-NotoSerif.txt`).
 
 Everything else is under the repository's [MIT license](../../LICENSE).
