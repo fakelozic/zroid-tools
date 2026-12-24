@@ -234,6 +234,8 @@ const Parser = struct {
         if (isOp(p.peek(), .pow)) {
             p.i += 1;
             const e = try p.unary();
+            // pow says 1 for anything to the 0, and for 1 to anything: even for what is no number.
+            if (std.math.isNan(b.v) or std.math.isNan(e.v)) return .{ .v = std.math.nan(f64) };
             return .{ .v = std.math.pow(f64, b.v, e.v) };
         }
         return b;
@@ -917,6 +919,13 @@ test "precedence, brackets, powers, implicit times" {
     try expectAnswer("2(3+4=", 14); // the open bracket closes itself
     try expectAnswer("-2^2=", -4);
     try expectAnswer("2^-1=", 0.5);
+}
+
+test "what isn't a number stays one under a power" {
+    for ([_][]const u8{ "s1n]^0=", "T90]^0=", "L0]^0=", "2.5!^0=", "1^s1n=", "1^L0=", "2*s1n]^0+1=" }) |keys| try expectFailure(keys, .not_a_number);
+    try expectAnswer("2^0=", 1);
+    try expectAnswer("0^0=", 1);
+    try expectAnswer("1^5=", 1);
 }
 
 test "percent as people use it" {
