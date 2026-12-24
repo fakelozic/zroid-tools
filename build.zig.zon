@@ -13,8 +13,8 @@
         // The Android side of zui apps, for the calculator. It brings the zui it was built with, which may be
         // another one than Still and Tempo use above.
         .zui_roid = .{
-            .url = "git+https://github.com/fakelozic/zui-roid#4e7af510445f361621d73ec068c87159c63b50a42f9f51ea7474e2dd3440cce6",
-            .hash = "zui_roid-0.1.0-dev-yS58W3bAAQDEjjUJ0ZWrcHFr3wCHIQrRGmVK7LaRQjF7",
+            .url = "git+https://github.com/fakelozic/zui-roid#43e33bddb13149ce104ef4e790534ddaa908a369cfa9859844511dfd4f1d8485",
+            .hash = "zui_roid-0.1.0-dev-yS58W3bAAQCjCHBSCDy-Voe7DZaBdiKFJMxpYmBSe07k",
         },
     },
     .paths = .{ "build.zig", "build.zig.zon", "apps", "shared", "LICENSE", "README.md", "THIRD_PARTY.md" },
