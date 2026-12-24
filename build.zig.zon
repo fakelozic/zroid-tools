@@ -7,14 +7,14 @@
         // zui at a pushed commit. To work on both at once, point it at a checkout instead:
         // `.zui = .{ .path = "../zui" },`
         .zui = .{
-            .url = "git+https://github.com/fakelozic/zui#edbce303c802405220fbc28180f33404597754f48405166407a531258c134d29",
-            .hash = "zui-0.2.0-dev-AKvLmCd2WQB-IRhIdymsTLv3Dtwto8vdGD37Gj7I4o2w",
+            .url = "git+https://github.com/fakelozic/zui#a3f88416b943645f89f056c075909651d260374a66db1b7d1dc21e5e7b9715c9",
+            .hash = "zui-0.2.0-dev-AKvLmD_TXgApK_xZI4jFAAT4gNGSd1Z6XL7LRgxL0zES",
         },
         // The Android side of zui apps, for the calculator. It brings the zui it was built with, which may be
         // another one than Still and Tempo use above.
         .zui_roid = .{
-            .url = "git+https://github.com/fakelozic/zui-roid#5a2126115266bc4b7e79dbad5e1ce6b78a71fc6ae8fe506f8ebc87b53d4a2b6f",
-            .hash = "zui_roid-0.1.0-dev-yS58W3bAAQAJtMJ5QvzZtFsEPJ2UOpj_FEtKkh1vrx6K",
+            .url = "git+https://github.com/fakelozic/zui-roid#4e7af510445f361621d73ec068c87159c63b50a42f9f51ea7474e2dd3440cce6",
+            .hash = "zui_roid-0.1.0-dev-yS58W3bAAQDEjjUJ0ZWrcHFr3wCHIQrRGmVK7LaRQjF7",
         },
     },
     .paths = .{ "build.zig", "build.zig.zon", "apps", "shared", "LICENSE", "README.md", "THIRD_PARTY.md" },
