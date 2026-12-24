@@ -257,8 +257,8 @@ pub const Ui = struct {
     ime: f32 = 0,
     /// The display's refresh rate the app asked for.
     target_hz: f32 = 60,
-    /// The local zone's offset from UTC, ms, and the wall clock, as of the last tick or frame.
-    tz: i64 = 0,
+    /// Local clocks, and the wall clock as of the last tick or frame.
+    zone: intent.Zone = .{ .ask = offsetAt },
     wall: i64 = 0,
 
     /// From the theme before (0) to the one now chosen (1), and what was on screen when it began.
@@ -484,11 +484,11 @@ pub const Ui = struct {
         }
     }
 
-    fn rowSection(u: *const Ui, i: usize, now: u64, wall: i64) Section {
+    fn rowSection(u: *Ui, i: usize, now: u64, wall: i64) Section {
         const f = &u.rows[u.ids[i]];
         if (now < f.linger_until) return f.linger_sec;
         const tk = &u.st.tasks[i];
-        return intent.sectionOf(tk.done == 1, tk.due_ms, wall, u.tz);
+        return intent.sectionOf(&u.zone, tk.done == 1, tk.due_ms, wall);
     }
 
     fn passesFilter(u: *const Ui, i: usize) bool {
@@ -791,22 +791,22 @@ pub const Ui = struct {
     }
 
     /// When a reminder choice falls.
-    fn dueFor(u: *const Ui, pick: u8, wall: i64) i64 {
+    fn dueFor(u: *Ui, pick: u8, wall: i64) i64 {
         return switch (pick) {
             1 => wall + 15 * 60_000,
             2 => wall + 60 * 60_000,
-            3 => intent.atLocal(wall, u.tz, 1, 9 * 60),
+            3 => intent.atLocal(&u.zone, wall, 1, 9 * 60),
             // This evening, or in three hours once it is evening.
-            4 => if (u.eveningOver(wall)) wall + 3 * 60 * 60_000 else intent.atLocal(wall, u.tz, 0, 20 * 60),
+            4 => if (u.eveningOver(wall)) wall + 3 * 60 * 60_000 else intent.atLocal(&u.zone, wall, 0, 20 * 60),
             else => 0,
         };
     }
 
-    fn eveningOver(u: *const Ui, wall: i64) bool {
-        return wall > intent.atLocal(wall, u.tz, 0, 19 * 60);
+    fn eveningOver(u: *Ui, wall: i64) bool {
+        return wall > intent.atLocal(&u.zone, wall, 0, 19 * 60);
     }
 
-    fn dueName(u: *const Ui, pick: u8) []const u8 {
+    fn dueName(u: *Ui, pick: u8) []const u8 {
         return switch (pick) {
             1 => "15 min",
             2 => "1 hour",
@@ -941,8 +941,8 @@ pub const Ui = struct {
             },
             3 => {
                 u.snapshot();
-                const minute: i64 = if (tk.due_ms > 0) @divFloor(@mod(tk.due_ms + u.tz, intent.day_ms), 60_000) else 9 * 60;
-                u.st.snoozeTask(i, intent.atLocal(wall, u.tz, 1, minute));
+                const minute: i64 = if (tk.due_ms > 0) u.zone.minuteOfDay(tk.due_ms) else 9 * 60;
+                u.st.snoozeTask(i, intent.atLocal(&u.zone, wall, 1, minute));
                 u.say(now, true, "Moved to tomorrow", .{});
             },
             menu_priority => {
@@ -1021,8 +1021,7 @@ pub const Ui = struct {
     }
 
     pub fn tick(u: *Ui, now: u64, wall: i64) void {
-        const tm = localTime(wall);
-        u.tz = @as(i64, tm.tm_gmtoff) * 1000;
+        u.zone.tick(wall);
         u.wall = wall;
 
         if (u.st.due(wall)) {
@@ -2272,7 +2271,7 @@ pub const Ui = struct {
         const my = y + u.d(49);
         var mx = tx;
         var db: [32]u8 = undefined;
-        const due = intent.dueLabel(&db, tk.due_ms, wall, u.tz);
+        const due = intent.dueLabel(&db, &u.zone, tk.due_ms, wall);
         if (due.kind != .anytime and tk.done == 0) {
             mx += t.draw(b, .small, mx, my, switch (due.kind) {
                 .overdue => pal.danger,
@@ -2404,7 +2403,7 @@ pub const Ui = struct {
         const tx = m + u.d(54);
         _ = t.drawFit(b, .body_med, tx, y + u.d(33), pal.ink, tk.name(), bw - u.d(72));
         var db: [32]u8 = undefined;
-        const due = intent.dueLabel(&db, tk.due_ms, wall + 1, u.tz);
+        const due = intent.dueLabel(&db, &u.zone, tk.due_ms, wall + 1);
         _ = t.draw(b, .small, tx, y + u.d(54), pal.muted, if (due.kind == .overdue) "Reminder \u{00B7} now" else "Reminder \u{00B7} soon");
         const g = u.d(8);
         const x0 = m + u.d(14);
@@ -2597,7 +2596,7 @@ pub const Ui = struct {
         // When, how important, which list: quiet until set, then in their colour.
         {
             var db: [32]u8 = undefined;
-            const kept = if (u.due_pick == due_keep) if (u.editing) |slot| if (u.indexOfSlot(slot)) |i| intent.dueLabel(&db, u.st.tasks[i].due_ms, u.wall, u.tz).text else null else null else null;
+            const kept = if (u.due_pick == due_keep) if (u.editing) |slot| if (u.indexOfSlot(slot)) |i| intent.dueLabel(&db, &u.zone, u.st.tasks[i].due_ms, u.wall).text else null else null else null;
             const pills = [3]struct { name: []const u8, icon: ?text_mod.IconId, tint: Color, set: bool }{
                 .{ .name = kept orelse u.dueName(u.due_pick), .icon = .bell, .tint = u.accent, .set = u.due_pick != 0 },
                 .{ .name = if (u.prio_pick == .none) "Priority" else prio_names[@backingInt(u.prio_pick)], .icon = .flag, .tint = u.prioColor(u.prio_pick), .set = u.prio_pick != .none },
@@ -2711,6 +2710,11 @@ fn localTime(wall_ms: i64) c.struct_tm {
     var tm: c.struct_tm = undefined;
     _ = c.localtime_r(&t, &tm);
     return tm;
+}
+
+/// How far local clocks are ahead of UTC then, ms.
+fn offsetAt(wall_ms: i64) i64 {
+    return @as(i64, localTime(wall_ms).tm_gmtoff) * 1000;
 }
 
 pub fn dayKey(wall_ms: i64) i32 {

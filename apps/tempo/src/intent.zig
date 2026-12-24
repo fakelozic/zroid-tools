@@ -39,8 +39,7 @@ pub fn placeMenu(top: f32, bottom: f32, h: f32, gap: f32, lo: f32, hi: f32) Plac
 }
 
 // ---------------------------------------------------------------------------------------------
-// Reminder times. Wall-clock milliseconds; `offset` is the local zone's offset from UTC (ms),
-// so the logic stays pure.
+// Reminder times, in wall-clock milliseconds.
 
 pub const day_ms: i64 = 24 * 60 * 60 * 1000;
 
@@ -48,16 +47,60 @@ pub fn localDay(wall: i64, offset: i64) i64 {
     return @divFloor(wall + offset, day_ms);
 }
 
-/// Wall-clock ms of local `minute` (minutes after midnight) `days` days after today.
-pub fn atLocal(now: i64, offset: i64, days: i64, minute: i64) i64 {
-    return (localDay(now, offset) + days) * day_ms - offset + minute * 60_000;
+/// How far local clocks are ahead of UTC (ms), at any moment: not only now, because they may change
+/// before a reminder is due. It keeps the last answers, since every row asks on every frame.
+pub const Zone = struct {
+    /// Asks the system.
+    ask: *const fn (wall: i64) i64,
+    known: [32]?Known = @splat(null),
+    /// The minute the answers are from.
+    from: i64 = 0,
+
+    const Known = struct { minute: i64, offset: i64 };
+
+    /// Asks anew each minute, as the phone may have travelled.
+    pub fn tick(z: *Zone, now: i64) void {
+        const minute = @divFloor(now, 60_000);
+        if (minute == z.from) return;
+        z.from = minute;
+        z.known = @splat(null);
+    }
+
+    pub fn at(z: *Zone, wall: i64) i64 {
+        // Clocks change on a whole minute.
+        const minute = @divFloor(wall, 60_000);
+        const slot = &z.known[@intCast(@mod(minute, z.known.len))];
+        if (slot.*) |k| if (k.minute == minute) return k.offset;
+        const offset = z.ask(wall);
+        slot.* = .{ .minute = minute, .offset = offset };
+        return offset;
+    }
+
+    fn day(z: *Zone, wall: i64) i64 {
+        return localDay(wall, z.at(wall));
+    }
+
+    /// Minutes after midnight on local clocks.
+    pub fn minuteOfDay(z: *Zone, wall: i64) i64 {
+        return @divFloor(@mod(wall + z.at(wall), day_ms), 60_000);
+    }
+};
+
+/// Wall-clock ms of local `minute` (minutes after midnight) `days` days after today: the first time
+/// the clocks show it, if they do twice, and as long after the jump if they jump over it.
+pub fn atLocal(zone: *Zone, now: i64, days: i64, minute: i64) i64 {
+    const there = (zone.day(now) + days) * day_ms + minute * 60_000;
+    const before = zone.at(there - day_ms);
+    const after = zone.at(there + day_ms);
+    if (zone.at(there - before) != before and zone.at(there - after) == after) return there - after;
+    return there - before;
 }
 
 pub const Section = enum(u8) { today = 0, upcoming = 1, completed = 2 };
 
-pub fn sectionOf(done: bool, due: i64, now: i64, offset: i64) Section {
+pub fn sectionOf(zone: *Zone, done: bool, due: i64, now: i64) Section {
     if (done) return .completed;
-    if (due == 0 or localDay(due, offset) <= localDay(now, offset)) return .today;
+    if (due == 0 or zone.day(due) <= zone.day(now)) return .today;
     return .upcoming;
 }
 
@@ -67,7 +110,7 @@ pub const Due = struct { text: []const u8, kind: DueKind };
 
 /// The due pill's words: "Anytime", "Overdue", "In 15m", "18:30", "Tomorrow 09:00", "Fri 09:00",
 /// "12 Dec".
-pub fn dueLabel(buf: []u8, due: i64, now: i64, offset: i64) Due {
+pub fn dueLabel(buf: []u8, zone: *Zone, due: i64, now: i64) Due {
     if (due == 0) return .{ .text = "Anytime", .kind = .anytime };
     if (due <= now) return .{ .text = "Overdue", .kind = .overdue };
     const left = due - now;
@@ -75,14 +118,13 @@ pub fn dueLabel(buf: []u8, due: i64, now: i64, offset: i64) Due {
         const mins = @divFloor(left + 59_999, 60_000);
         return .{ .text = std.fmt.bufPrint(buf, "In {d}m", .{mins}) catch "Soon", .kind = .soon };
     }
-    const local = due + offset;
-    const minute_of_day = @divFloor(@mod(local, day_ms), 60_000);
+    const minute_of_day = zone.minuteOfDay(due);
     const hh: u32 = @intCast(@divFloor(minute_of_day, 60));
     const mm: u32 = @intCast(@mod(minute_of_day, 60));
-    const days = localDay(due, offset) - localDay(now, offset);
+    const day = zone.day(due);
+    const days = day - zone.day(now);
     if (days <= 0) return .{ .text = std.fmt.bufPrint(buf, "{d:0>2}:{d:0>2}", .{ hh, mm }) catch "", .kind = .today };
     if (days == 1) return .{ .text = std.fmt.bufPrint(buf, "Tomorrow {d:0>2}:{d:0>2}", .{ hh, mm }) catch "", .kind = .later };
-    const day = localDay(due, offset);
     if (days < 7) {
         const names = [_][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
         // 1970-01-01 was a Thursday.
@@ -187,31 +229,94 @@ test "the menu goes below the row, else above, and is never clipped" {
     try testing.expect(squeezed.y >= 50 and squeezed.y + 700 <= 1000);
 }
 
+/// Zones for the tests.
+const zones = struct {
+    fn utc(_: i64) i64 {
+        return 0;
+    }
+    fn india(_: i64) i64 {
+        return (5 * 60 + 30) * 60_000;
+    }
+    /// Berlin in 2027: an hour more from 28 March to 31 October, both at 01:00 UTC.
+    const spring: i64 = 1_806_195_600_000;
+    const autumn: i64 = 1_824_944_400_000;
+    fn berlin(wall: i64) i64 {
+        return if (wall >= spring and wall < autumn) 2 * hour else hour;
+    }
+    const hour: i64 = 3_600_000;
+};
+
 test "due labels" {
     var buf: [32]u8 = undefined;
-    const offset: i64 = 0;
+    var utc: Zone = .{ .ask = zones.utc };
     // 2026-12-10 12:00 UTC, a Thursday.
     const now: i64 = 1_796_904_000_000;
-    try testing.expectEqualStrings("Anytime", dueLabel(&buf, 0, now, offset).text);
-    try testing.expectEqualStrings("Overdue", dueLabel(&buf, now - 1, now, offset).text);
-    try testing.expectEqualStrings("In 15m", dueLabel(&buf, now + 15 * 60_000, now, offset).text);
-    try testing.expectEqualStrings("In 1m", dueLabel(&buf, now + 1_000, now, offset).text);
-    try testing.expectEqualStrings("18:30", dueLabel(&buf, now + 6 * 3_600_000 + 30 * 60_000, now, offset).text);
-    try testing.expectEqualStrings("Tomorrow 09:00", dueLabel(&buf, atLocal(now, offset, 1, 9 * 60), now, offset).text);
-    try testing.expectEqualStrings("Sat 09:00", dueLabel(&buf, atLocal(now, offset, 2, 9 * 60), now, offset).text);
-    try testing.expectEqualStrings("25 Dec", dueLabel(&buf, atLocal(now, offset, 15, 9 * 60), now, offset).text);
+    try testing.expectEqualStrings("Anytime", dueLabel(&buf, &utc, 0, now).text);
+    try testing.expectEqualStrings("Overdue", dueLabel(&buf, &utc, now - 1, now).text);
+    try testing.expectEqualStrings("In 15m", dueLabel(&buf, &utc, now + 15 * 60_000, now).text);
+    try testing.expectEqualStrings("In 1m", dueLabel(&buf, &utc, now + 1_000, now).text);
+    try testing.expectEqualStrings("18:30", dueLabel(&buf, &utc, now + 6 * 3_600_000 + 30 * 60_000, now).text);
+    try testing.expectEqualStrings("Tomorrow 09:00", dueLabel(&buf, &utc, atLocal(&utc, now, 1, 9 * 60), now).text);
+    try testing.expectEqualStrings("Sat 09:00", dueLabel(&buf, &utc, atLocal(&utc, now, 2, 9 * 60), now).text);
+    try testing.expectEqualStrings("25 Dec", dueLabel(&buf, &utc, atLocal(&utc, now, 15, 9 * 60), now).text);
     // A zone east of UTC moves the day boundary.
-    const ist: i64 = (5 * 60 + 30) * 60_000;
-    try testing.expectEqualStrings("Tomorrow 09:00", dueLabel(&buf, atLocal(now, ist, 1, 9 * 60), now, ist).text);
+    var ist: Zone = .{ .ask = zones.india };
+    try testing.expectEqualStrings("Tomorrow 09:00", dueLabel(&buf, &ist, atLocal(&ist, now, 1, 9 * 60), now).text);
 }
 
 test "sections follow the local day" {
+    var utc: Zone = .{ .ask = zones.utc };
     const now: i64 = 1_796_904_000_000;
-    try testing.expectEqual(Section.today, sectionOf(false, 0, now, 0));
-    try testing.expectEqual(Section.today, sectionOf(false, now - day_ms, now, 0));
-    try testing.expectEqual(Section.today, sectionOf(false, now + 3_600_000, now, 0));
-    try testing.expectEqual(Section.upcoming, sectionOf(false, now + day_ms, now, 0));
-    try testing.expectEqual(Section.completed, sectionOf(true, now + day_ms, now, 0));
+    try testing.expectEqual(Section.today, sectionOf(&utc, false, 0, now));
+    try testing.expectEqual(Section.today, sectionOf(&utc, false, now - day_ms, now));
+    try testing.expectEqual(Section.today, sectionOf(&utc, false, now + 3_600_000, now));
+    try testing.expectEqual(Section.upcoming, sectionOf(&utc, false, now + day_ms, now));
+    try testing.expectEqual(Section.completed, sectionOf(&utc, true, now + day_ms, now));
+}
+
+test "a reminder set before the clocks change comes at the time it says" {
+    const hour = zones.hour;
+    var buf: [32]u8 = undefined;
+    // The evening before each change, at 20:00: tomorrow at 9 is 12 hours away in spring, 14 in autumn.
+    for ([_]i64{ zones.spring - 6 * hour, zones.autumn - 7 * hour }, [_]i64{ 12, 14 }) |now, hours| {
+        var z: Zone = .{ .ask = zones.berlin };
+        try testing.expectEqual(20 * 60, z.minuteOfDay(now));
+        const due = atLocal(&z, now, 1, 9 * 60);
+        try testing.expectEqual(hours * hour, due - now);
+        try testing.expectEqualStrings("Tomorrow 09:00", dueLabel(&buf, &z, due, now).text);
+        // The last minutes of tomorrow and the first of the day after stay on their days.
+        const late = atLocal(&z, now, 1, 23 * 60 + 45);
+        try testing.expectEqualStrings("Tomorrow 23:45", dueLabel(&buf, &z, late, now).text);
+        try testing.expectEqual(Section.today, sectionOf(&z, false, late, late - hour));
+        const early = atLocal(&z, now, 2, 15);
+        try testing.expectEqual(30 * 60_000, early - late);
+        try testing.expectEqual(Section.upcoming, sectionOf(&z, false, early, late));
+    }
+    // 02:30 doesn't exist on 28 March: 03:30. It comes twice on 31 October: the first.
+    var z: Zone = .{ .ask = zones.berlin };
+    try testing.expectEqual(zones.spring + hour / 2, atLocal(&z, zones.spring - 6 * hour, 1, 150));
+    try testing.expectEqual(zones.autumn - hour / 2, atLocal(&z, zones.autumn - 7 * hour, 1, 150));
+}
+
+test "the zone is asked anew each minute, and only then" {
+    const S = struct {
+        var asked: usize = 0;
+        fn ask(_: i64) i64 {
+            asked += 1;
+            return 0;
+        }
+    };
+    var z: Zone = .{ .ask = S.ask };
+    const now: i64 = 1_796_904_000_000;
+    z.tick(now);
+    for (0..100) |i| {
+        z.tick(now + @as(i64, @intCast(i)));
+        _ = z.at(now + zones.hour);
+    }
+    try testing.expectEqual(@as(usize, 1), S.asked);
+    z.tick(now + 60_000);
+    _ = z.at(now + zones.hour);
+    try testing.expectEqual(@as(usize, 2), S.asked);
 }
 
 test "keys type characters, sentence case, backspace by character" {
