@@ -37,9 +37,9 @@ You need:
   Kotlin to what the app uses.
 
 The build fetches the [zui](https://github.com/fakelozic/zui) revision pinned in
-[build.zig.zon](build.zig.zon). Calculator uses zui's Android activity and CPU
-renderer. Tempo uses its fonts and rasteriser to prepare text and icons for the GPU.
-still uses zui for text and thread coordination.
+[build.zig.zon](build.zig.zon). Tempo uses its fonts and rasteriser to prepare text
+and icons for the GPU. still uses it for text and thread coordination. Calculator is a whole zui
+app: it runs on [zui-roid](https://github.com/fakelozic/zui-roid), which brings its own zui.
 
 ```sh
 zig build                              # every app's native library, in zig-out/lib/
@@ -58,9 +58,10 @@ phone, so keep using one key per app.
 On zui, as the calculator is:
 
 1. Make `apps/<app>/` with `<app>.zig` (its part of the build: an `add` that builds
-   `lib<app>.so` with `ndk.nativeLibrary`, installs zui's Kotlin host from the zui dependency's
-   `src/android/kotlin` into `zig-out/kotlin/<app>` for `apk.sh`, and adds its PC tests),
-   `src/main.zig` (`zui.android.exportActivity` with the app's view), `android/AndroidManifest.xml`
+   `lib<app>.so` with `ndk.nativeLibrary`, takes zui and the Android side from the
+   [zui-roid](https://github.com/fakelozic/zui-roid) dependency, installs its `kotlin` into
+   `zig-out/kotlin/<app>` for `apk.sh`, and adds its PC tests),
+   `src/main.zig` (zui-roid's `exportActivity` with the app's view), `android/AndroidManifest.xml`
    (package `io.github.fakelozic.<app>`, activity `io.github.fakelozic.zui.ZuiActivity`,
    `android.app.lib_name` = `<app>`) and `android/res/`.
 2. Add `_ = @import("apps/<app>/<app>.zig").add(b, &ndk, optimize, tests);` to `build.zig`.

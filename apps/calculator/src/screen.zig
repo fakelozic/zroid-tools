@@ -20,6 +20,7 @@
 
 const std = @import("std");
 const zui = @import("zui");
+const roid = @import("zui_roid");
 const draw = zui.draw;
 const text = zui.text;
 const motion = zui.motion;
@@ -206,22 +207,22 @@ const ac_key = 0;
 
 // ── what the screen needs from Android ──────────────────────────────────────────────────────
 
-/// What the view is told about the device. On the phone `main.zig` fills it from zui.android's
+/// What the view is told about the device. On the phone `main.zig` fills it from zui-roid's
 /// host; tests fill it themselves.
 pub const Env = struct {
-    insets: zui.android.Insets = .{},
+    insets: roid.Insets = .{},
     /// The system's edge-swipe strips (`Host.gestures`): the home swipe's at the bottom.
-    gestures: zui.android.Insets = .{},
+    gestures: roid.Insets = .{},
     /// The system's dark theme is on.
     night: bool = true,
-    host: ?*zui.android.Host = null,
+    host: ?*roid.Host = null,
     /// The sheet's Vibration switch (`view` sets it from the settings).
     vibrate: bool = true,
     /// Tests count the haptics here, and find the last copied number.
     felt: ?*u32 = null,
     clip: ?*Clip = null,
 
-    fn feel(e: Env, h: zui.android.Haptic) void {
+    fn feel(e: Env, h: roid.Haptic) void {
         if (!e.vibrate) return;
         if (e.felt) |n| n.* += 1;
         if (e.host) |x| x.feel(h);
@@ -390,7 +391,7 @@ pub const Geo = struct {
     main_w: f32,
     u: f32,
 
-    pub fn of(size: [2]u32, insets: zui.android.Insets, look: theme.Look, rail: f32) Geo {
+    pub fn of(size: [2]u32, insets: roid.Insets, look: theme.Look, rail: f32) Geo {
         const win: Rect = .{ .w = @floatFromInt(size[0]), .h = @floatFromInt(size[1]) };
         const safe: Rect = .{
             .x = insets.left,

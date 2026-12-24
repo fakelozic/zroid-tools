@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const zui = @import("zui");
+const roid = @import("zui_roid");
 const screen = @import("screen.zig");
 const history = @import("history.zig");
 const engine = @import("engine.zig");
@@ -16,10 +17,10 @@ const ms = zui.motion.ms;
 /// The phone's window in logical pixels, its scale, and its bars.
 pub const size: [2]u32 = .{ 463, 1030 };
 pub const scale: zui.draw.Scale = .{ .per120 = 281 };
-pub const insets: zui.android.Insets = .{ .top = 41, .bottom = 20 };
+pub const insets: roid.Insets = .{ .top = 41, .bottom = 20 };
 /// The same phone on its side: the camera's cutout is at the left.
 pub const side_size: [2]u32 = .{ size[1], size[0] };
-pub const side_insets: zui.android.Insets = .{ .left = 41, .top = 28, .bottom = 20 };
+pub const side_insets: roid.Insets = .{ .left = 41, .top = 28, .bottom = 20 };
 
 pub const Scene = struct {
     name: []const u8,

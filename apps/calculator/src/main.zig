@@ -1,16 +1,17 @@
-//! The calculator on Android: zui.android runs `screen.view` behind zui's `ZuiActivity`.
+//! The calculator on Android: zui-roid runs `screen.view` behind its `ZuiActivity`.
 //! Its history, sum and look are read when it starts and kept whenever it goes to the
 //! background (and at once after =, Clear and a change of look).
 
 const std = @import("std");
 const zui = @import("zui");
+const roid = @import("zui_roid");
 const screen = @import("screen.zig");
 const fonts = @import("fonts.zig");
 
 var app: screen.App = .init(std.heap.c_allocator);
 
 comptime {
-    zui.android.exportActivity(screen.App, &app, .{
+    roid.exportActivity(screen.App, &app, .{
         .view = view,
         .fonts = fonts.make,
         .start = start,
@@ -20,7 +21,7 @@ comptime {
 }
 
 fn env() screen.Env {
-    const h = zui.android.host();
+    const h = roid.host();
     return .{ .insets = h.insets, .gestures = h.gestures, .night = h.night, .host = h };
 }
 
@@ -28,14 +29,14 @@ fn view(ui: *zui.Ui, a: *screen.App) void {
     screen.view(ui, a, env());
 }
 
-fn start(a: *screen.App, h: *zui.android.Host) void {
+fn start(a: *screen.App, h: *roid.Host) void {
     a.load(h.data_dir);
 }
 
-fn pause(a: *screen.App, _: *zui.android.Host) void {
+fn pause(a: *screen.App, _: *roid.Host) void {
     a.save();
 }
 
-fn back(a: *screen.App, _: *zui.android.Host) void {
+fn back(a: *screen.App, _: *roid.Host) void {
     screen.back(a);
 }

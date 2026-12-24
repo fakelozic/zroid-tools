@@ -3,8 +3,8 @@
 An Android calculator with a running history. Tap an earlier result to use it in
 a new calculation, or hold it to copy the value. Scroll up to see older calculations.
 
-Calculator uses [zui](https://github.com/fakelozic/zui) and its Kotlin host,
-`ZuiActivity`. It shares its design and calculation rules with
+Calculator uses [zui](https://github.com/fakelozic/zui), and
+[zui-roid](https://github.com/fakelozic/zui-roid) to run it on Android. It shares its design and calculation rules with
 [Tally](https://github.com/fakelozic/ryos/tree/main/apps/tally), the RyOS desktop calculator.
 
 ## Using Calculator
@@ -43,8 +43,8 @@ shared/android/apk.sh calculator install       # build, sign and install over ad
 
 | File | What it does |
 | --- | --- |
-| `calculator.zig` | its part of the repo build: the library, zui's Kotlin host, the tests and shots |
-| `src/main.zig` | the Android entry point: `zui.android.exportActivity` |
+| `calculator.zig` | its part of the repo build: the library, zui-roid's Kotlin host, the tests and shots |
+| `src/main.zig` | the Android entry point: zui-roid's `exportActivity` |
 | `src/engine.zig` | keys → sum, working it out, numbers for people (pure, tested) |
 | `src/screen.zig` | the screen: layout, keys, display and history, the sheet, animation |
 | `src/theme.zig` | the two looks' colours, light and dark |

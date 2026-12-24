@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- A zui app: zui's ZuiActivity (a NativeActivity with a little Kotlin, built in from the zui
+<!-- A zui app: zui-roid's ZuiActivity (a NativeActivity with a little Kotlin, built in from that
      dependency) loads libcalculator.so and hands it the window, touches, insets, the back gesture
      and haptics. No permissions. It starts upright and asks to be turned for the science keys
      (Android 16+ ignores this on large screens, sw600dp and up). -->

@@ -27,8 +27,8 @@ licences. Each is listed here with where it lives in this repository.
 
 ## Calculator (`apps/calculator`)
 
-- The calculator is a zui app (MIT, <https://github.com/fakelozic/zui>, at the commit
-  `build.zig.zon` names): zui draws it, rasterises its text with the same font-rs port (Apache
+- The calculator is a zui app (MIT, <https://github.com/fakelozic/zui>) on zui-roid (MIT,
+  <https://github.com/fakelozic/zui-roid>, at the commit `build.zig.zon` names): zui draws it, rasterises its text with the same font-rs port (Apache
   License 2.0) as above, and supplies its Inter faces (Inter's `InterVariable.ttf`, SIL Open Font
   License 1.1, listed in zui's own `THIRD_PARTY.md`).
 - **JetBrains Mono (SIL Open Font License 1.1):** `apps/calculator/src/fonts/JetBrainsMono-Medium.ttf`,

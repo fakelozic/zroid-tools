@@ -22,6 +22,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const zui = @import("zui");
+const roid = @import("zui_roid");
 const engine = @import("engine.zig");
 const theme = @import("theme.zig");
 
@@ -132,7 +133,7 @@ pub const Saved = struct {
 
 /// A line in the log on the phone (logcat); nothing on this PC, where only the tests run.
 fn note(comptime fmt: []const u8, args: anytype) void {
-    if (builtin.abi.isAndroid()) zui.android.log(.warn, fmt, args);
+    if (builtin.abi.isAndroid()) roid.log(.warn, fmt, args);
 }
 
 /// The file's path in `dir`.
